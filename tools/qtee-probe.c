@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
-/* Inspect the stock QSEECOM compatibility service without loading a TA. */
+/* Native QTEE discovery and explicitly requested signed-TA loading. */
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
+#include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -10,10 +13,12 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
 #include <linux/tee.h>
+#include <linux/goodix-fingerprint.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-heap.h>
 
@@ -197,6 +202,81 @@ static int report(const char *operation, int ret)
 	return 1;
 }
 
+/* Load the signed full ELF layout reconstructed from the vendor split files. */
+static int load_application(struct transport *t, uint64_t loader,
+			    const char *path, uint64_t *application)
+{
+	int image_fd = -1, memory_fd = -1, ret = -1, saved_errno;
+	struct stat st;
+	const uint8_t *image = MAP_FAILED;
+	void *shared = MAP_FAILED;
+	size_t size = 0, mapped_size = 0;
+	struct tee_ioctl_shm_alloc_data allocation = {};
+	char name[] = "gfvermeer";
+
+	if (t->android) { errno = EOPNOTSUPP; return -1; }
+	image_fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	if (image_fd < 0 || fstat(image_fd, &st))
+		goto out;
+	if (!S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(Elf64_Ehdr) ||
+	    st.st_size > (32L << 20)) {
+		errno = EINVAL;
+		goto out;
+	}
+	size = st.st_size;
+	image = mmap(NULL, size, PROT_READ, MAP_PRIVATE, image_fd, 0);
+	if (image == MAP_FAILED)
+		goto out;
+	Elf64_Ehdr header;
+	memcpy(&header, image, sizeof(header));
+	if (memcmp(header.e_ident, ELFMAG, SELFMAG) ||
+	    header.e_ident[EI_CLASS] != ELFCLASS64 ||
+	    header.e_ident[EI_DATA] != ELFDATA2LSB ||
+	    header.e_machine != EM_AARCH64 || header.e_type != ET_DYN ||
+	    header.e_ehsize != sizeof(header) ||
+	    header.e_phentsize != sizeof(Elf64_Phdr) || !header.e_phnum ||
+	    header.e_phnum > 128 || header.e_phoff > size ||
+	    header.e_phnum > (size - header.e_phoff) / sizeof(Elf64_Phdr)) {
+		errno = EINVAL;
+		goto out;
+	}
+	for (unsigned int i = 0; i < header.e_phnum; i++) {
+		Elf64_Phdr segment;
+		memcpy(&segment, image + header.e_phoff + i * sizeof(segment), sizeof(segment));
+		if (segment.p_offset > size || segment.p_filesz > size - segment.p_offset) {
+			errno = EINVAL;
+			goto out;
+		}
+	}
+	allocation.size = size;
+	memory_fd = ioctl(t->fd, TEE_IOC_SHM_ALLOC, &allocation);
+	if (memory_fd < 0)
+		goto out;
+	mapped_size = allocation.size;
+	if (mapped_size < size) { errno = EPROTO; goto out; }
+	shared = mmap(NULL, mapped_size, PROT_READ | PROT_WRITE, MAP_SHARED, memory_fd, 0);
+	if (shared == MAP_FAILED)
+		goto out;
+	memcpy(shared, image, size);
+	struct parameter p[] = {
+		{ .type = BUFFER_IN, .buffer = name, .size = sizeof(name) - 1 },
+		{ .type = OBJECT_IN, .object = allocation.id, .object_flags = QTEE_OBJREF_FLAG_MEM },
+		{ .type = OBJECT_OUT },
+	};
+	/* ICompatAppLoader::loadFromRegion, used by QSEECom_start_app(). */
+	ret = invoke(t, loader, 0, p, 3);
+	if (!ret)
+		*application = p[2].object;
+out:
+	saved_errno = errno;
+	if (shared != MAP_FAILED) munmap(shared, mapped_size);
+	if (memory_fd >= 0) close(memory_fd);
+	if (image != MAP_FAILED) munmap((void *)image, size);
+	if (image_fd >= 0) close(image_fd);
+	errno = saved_errno;
+	return ret;
+}
+
 struct command_envelope {
 	uint64_t payload_address;
 	uint32_t payload_size;
@@ -210,51 +290,54 @@ struct command_envelope {
 };
 _Static_assert(sizeof(struct command_envelope) == 48, "Goodix envelope ABI");
 
-/* The only TA operation implemented here is SZProductTest::getVersion(). */
-static int read_version(struct transport *t, uint64_t app, uint64_t time_ms)
+/* Only bounded bring-up commands use this helper; no image/template dumps. */
+static int goodix_command(struct transport *t, uint64_t app, void *command,
+                          size_t command_size, uint32_t sequence, uint64_t time_ms)
 {
 	const size_t length = 4096;
-	int memory_fd = -1, heap_fd = -1, ret, status = 1;
+	int memory_fd = -1, heap_fd = -1, ret = -1, saved_errno;
 	uint64_t memory_id;
 	uint8_t *payload = MAP_FAILED;
 	struct command_envelope envelope = {
-		.payload_size = 664, .sequence = 1, .time_ms = time_ms,
+		.payload_size = command_size, .sequence = sequence, .time_ms = time_ms,
 	};
 	uint32_t patch_offsets[4] = {};
 	uint32_t is_64bit = 1;
 	struct dma_buf_sync sync = { .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_RW };
 
+	if (command_size < 28 || command_size > length) {
+		errno = EINVAL;
+		return -1;
+	}
 	if (t->android) {
 		struct dma_heap_allocation_data allocation = {
 			.len = length, .fd_flags = O_RDWR | O_CLOEXEC,
 		};
 		heap_fd = open("/dev/dma_heap/qcom,qseecom", O_RDONLY | O_CLOEXEC);
-		if (heap_fd < 0) { report("open QSEE heap", -1); goto out; }
-		if (ioctl(heap_fd, DMA_HEAP_IOCTL_ALLOC, &allocation) < 0) {
-			report("allocate QSEE buffer", -1); goto out;
-		}
+		if (heap_fd < 0)
+			goto out;
+		if (ioctl(heap_fd, DMA_HEAP_IOCTL_ALLOC, &allocation) < 0)
+			goto out;
 		memory_fd = allocation.fd;
 		memory_id = memory_fd;
 	} else {
 		struct tee_ioctl_shm_alloc_data allocation = { .size = length };
 		memory_fd = ioctl(t->fd, TEE_IOC_SHM_ALLOC, &allocation);
-		if (memory_fd < 0) { report("allocate TEE buffer", -1); goto out; }
+		if (memory_fd < 0)
+			goto out;
 		memory_id = allocation.id;
 	}
 	payload = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_SHARED, memory_fd, 0);
-	if (payload == MAP_FAILED) { report("map shared buffer", -1); goto out; }
-	if (t->android && ioctl(memory_fd, DMA_BUF_IOCTL_SYNC, &sync) < 0) {
-		report("begin buffer access", -1); goto out;
-	}
+	if (payload == MAP_FAILED)
+		goto out;
+	if (t->android && ioctl(memory_fd, DMA_BUF_IOCTL_SYNC, &sync) < 0)
+		goto out;
 	memset(payload, 0, length);
-	uint32_t module = 1003, command = 7;
-	memcpy(payload + 4, &module, sizeof(module));
-	memcpy(payload + 8, &command, sizeof(command));
+	memcpy(payload, command, command_size);
 	if (t->android) {
 		sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_RW;
-		if (ioctl(memory_fd, DMA_BUF_IOCTL_SYNC, &sync) < 0) {
-			report("end buffer access", -1); goto out;
-		}
+		if (ioctl(memory_fd, DMA_BUF_IOCTL_SYNC, &sync) < 0)
+			goto out;
 	}
 	struct parameter p[10] = {
 		{ .type = BUFFER_IN, .buffer = &envelope, .size = sizeof(envelope) },
@@ -270,52 +353,101 @@ static int read_version(struct transport *t, uint64_t app, uint64_t time_ms)
 	};
 	/* IQSEEComCompatApp::sendRequest, as used by the stock QSEECom API. */
 	ret = invoke(t, app, 0, p, 10);
-	if (ret) { report("get version transport", ret); goto out; }
-	if (envelope.status) { report("get version envelope", envelope.status); goto out; }
+	if (ret)
+		goto out;
+	if (p[4].size != sizeof(envelope) || p[5].size != sizeof(envelope)) {
+		errno = EPROTO;
+		ret = -1;
+		goto out;
+	}
+	if (envelope.status) { ret = envelope.status; goto out; }
 	if (t->android) {
 		sync.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_RW;
 		if (ioctl(memory_fd, DMA_BUF_IOCTL_SYNC, &sync) < 0) {
-			report("begin result access", -1); goto out;
+			ret = -1;
+			goto out;
 		}
 	}
+	memcpy(command, payload, command_size);
 	int32_t ta_status;
 	memcpy(&ta_status, payload + 12, sizeof(ta_status));
-	if (ta_status) { report("get version TA", ta_status); goto sync_out; }
-	/* Print only bounded printable metadata, never dump image/template buffers. */
-	for (size_t i = 28; i < 664;) {
+	ret = ta_status;
+	if (t->android) {
+		sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_RW;
+		if (ioctl(memory_fd, DMA_BUF_IOCTL_SYNC, &sync) < 0)
+			ret = -1;
+	}
+out:
+	saved_errno = errno;
+	if (payload != MAP_FAILED) munmap(payload, length);
+	if (memory_fd >= 0) close(memory_fd);
+	if (heap_fd >= 0) close(heap_fd);
+	errno = saved_errno;
+	return ret;
+}
+
+static void command_header(void *buffer, uint32_t module, uint32_t command)
+{
+	memcpy((uint8_t *)buffer + 4, &module, sizeof(module));
+	memcpy((uint8_t *)buffer + 8, &command, sizeof(command));
+}
+
+static int read_version(struct transport *t, uint64_t app, uint64_t time_ms)
+{
+	uint8_t payload[664] = {};
+	command_header(payload, 1003, 7);
+	int ret = goodix_command(t, app, payload, sizeof(payload), 1, time_ms);
+	if (ret)
+		return report("get version", ret);
+	/* Print bounded printable metadata, never image/template buffers. */
+	for (size_t i = 28; i < sizeof(payload);) {
 		size_t first = i;
-		while (i < 664 && payload[i] >= 32 && payload[i] <= 126) i++;
+		while (i < sizeof(payload) && payload[i] >= 32 && payload[i] <= 126) i++;
 		if (i - first >= 4)
 			printf("version[%zu]=%.*s\n", first, (int)(i - first), payload + first);
 		i++;
 	}
-	status = 0;
-sync_out:
-	if (t->android) {
-		sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_RW;
-		if (ioctl(memory_fd, DMA_BUF_IOCTL_SYNC, &sync) < 0) {
-			report("end result access", -1); status = 1;
-		}
-	}
-out:
-	if (payload != MAP_FAILED) munmap(payload, length);
-	if (memory_fd >= 0) close(memory_fd);
-	if (heap_fd >= 0) close(heap_fd);
-	return status;
+	return 0;
+}
+
+/* Stock SensorDetector::init/detectSensor: identify hardware, without capture. */
+static int probe_sensor(struct transport *t, uint64_t app, uint64_t time_ms)
+{
+	uint8_t prepare[40] = {}, detect[44] = {};
+	uint64_t seconds = time_ms / 1000;
+	uint32_t info[4];
+
+	command_header(prepare, 1002, 0);
+	memcpy(prepare + 32, &seconds, sizeof(seconds));
+	int ret = goodix_command(t, app, prepare, sizeof(prepare), 1, time_ms);
+	if (ret)
+		return report("sensor pre-detect", ret);
+	command_header(detect, 1002, 1);
+	ret = goodix_command(t, app, detect, sizeof(detect), 2, time_ms);
+	if (ret)
+		return report("sensor detect", ret);
+	memcpy(info, detect + 28, sizeof(info));
+	printf("sensor-info=%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%" PRIu32 "\n",
+	       info[0], info[1], info[2], info[3]);
+	return 0;
 }
 
 int main(int argc, char **argv)
 {
 	struct transport t = { .fd = -1 };
+	bool sensor_test = argc == 4 && !strcmp(argv[1], "--probe-sensor");
+	bool may_load = sensor_test || (argc == 4 && !strcmp(argv[1], "--load-and-read-version"));
+	bool owned_app = false;
 	uint64_t env = UINT64_MAX, loader = UINT64_MAX, app = UINT64_MAX;
 	const char *device;
 	uint32_t uid = COMPAT_APPLOADER_UID, arch = 0;
 	uint8_t creds[32];
 	struct timespec now;
-	int ret, status = 1;
+	int ret, status = 1, sensor_fd = -1;
 
-	if (argc != 3 || (strcmp(argv[1], "--inspect") && strcmp(argv[1], "--read-version"))) {
-		fprintf(stderr, "Usage: %s --inspect|--read-version /dev/tee0|/dev/smcinvoke\n", argv[0]);
+	if (!may_load && (argc != 3 || (strcmp(argv[1], "--inspect") && strcmp(argv[1], "--read-version")))) {
+		fprintf(stderr, "Usage: %s --inspect|--read-version /dev/tee0|/dev/smcinvoke\n"
+			"       %s --load-and-read-version|--probe-sensor /dev/tee0 firmware.elf\n", argv[0], argv[0]);
 		return 2;
 	}
 	device = argv[2];
@@ -324,6 +456,10 @@ int main(int argc, char **argv)
 		return 2;
 	}
 	t.android = !strcmp(device, "/dev/smcinvoke");
+	if (may_load && t.android) {
+		fprintf(stderr, "Loading and sensor tests require native Linux QTEE\n");
+		return 2;
+	}
 	t.fd = open(device, O_RDWR | O_CLOEXEC);
 	if (t.fd < 0)
 		return report("open transport", -1);
@@ -365,22 +501,54 @@ int main(int argc, char **argv)
 		{ .type = BUFFER_OUT, .buffer = &arch, .size = sizeof(arch) },
 		{ .type = OBJECT_OUT },
 	};
-	/* Connect to an ALREADY loaded TA. Never load, unload or send a TA command. */
+	/* Inspection connects only; loading requires an explicit command-line mode. */
 	ret = invoke(&t, loader, 2, connection, 3);
-	if (ret) { report("connect gfvermeer", ret); goto out; }
-	app = connection[2].object;
-	if (connection[1].size != sizeof(arch) || app == UINT64_MAX) {
+	if (ret == 23 && may_load) {
+		ret = load_application(&t, loader, argv[3], &app);
+		if (ret) { report("load signed gfvermeer", ret); goto out; }
+		owned_app = true;
+		arch = 2;
+	} else if (ret) {
+		report("connect gfvermeer", ret);
+		goto out;
+	} else {
+		app = connection[2].object;
+	}
+	if (sensor_test && !owned_app) {
+		fprintf(stderr, "Sensor test requires its own TA; another client already loaded it\n");
+		goto out;
+	}
+	if ((!owned_app && connection[1].size != sizeof(arch)) || app == UINT64_MAX) {
 		fprintf(stderr, "Malformed compatibility loader response\n");
 		goto out;
 	}
 	printf("transport=%s service=%u app=gfvermeer architecture=%u connected\n",
 	       t.android ? "smcinvoke" : "qcomtee", uid, arch);
-	status = !strcmp(argv[1], "--read-version") ?
-		read_version(&t, app, (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000) : 0;
+	uint64_t time_ms = (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+	if (sensor_test) {
+		sensor_fd = open("/dev/goodix_fp", O_RDWR | O_CLOEXEC | O_NONBLOCK);
+		if (sensor_fd < 0) { report("open sensor resources", -1); goto out; }
+		if (ioctl(sensor_fd, GOODIX_FP_IOC_RESET, 0) < 0 ||
+		    ioctl(sensor_fd, GOODIX_FP_IOC_ENABLE_IRQ, 0) < 0) {
+			report("reset/enable sensor IRQ", -1);
+			goto out;
+		}
+		status = probe_sensor(&t, app, time_ms);
+	} else {
+		status = may_load || !strcmp(argv[1], "--read-version") ?
+			read_version(&t, app, time_ms) : 0;
+	}
 out:
+	/* QSEECom_shutdown_app() calls op 2 on a controller it loaded itself. */
+	if (owned_app) {
+		ret = invoke(&t, app, 2, NULL, 0);
+		if (ret) { report("shutdown owned gfvermeer", ret); status = 1; }
+	}
 	release_object(&t, app);
 	release_object(&t, loader);
 	release_object(&t, env);
 	close(t.fd);
+	if (sensor_fd >= 0)
+		close(sensor_fd);
 	return status;
 }

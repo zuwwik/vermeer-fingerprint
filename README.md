@@ -46,11 +46,48 @@ unload firmware. A missing TA produces an error rather than triggering a load.
 
 `--read-version` additionally requests bounded version metadata. The Android
 reference backend uses `/dev/smcinvoke`; the Linux backend uses `/dev/tee0`.
-Linux hardware tests are still pending. These tools are development probes,
-not an authentication service.
+These tools are development probes, not an authentication service.
 
-Host tests cover both UAPIs, CBOR credential encoding, valid object ID zero,
-resource cleanup, missing TAs and rejection of a different TEE implementation:
+## Verified on Linux
+
+On `7.2.0-sm8550-fp1+`, QTEE 5.2.0 successfully registers the native client and
+opens compatibility loader UID 122. The signed slot-A `gfvermeer` image loads
+from a shared memory object. Three repeated load/query/shutdown cycles return
+to an unloaded TA and zero QTEE module references, without new kernel errors
+or accumulating CMA allocations.
+
+The image is about 15 MiB, exceeding the kernel's 4 MiB buddy allocation limit.
+The experimental kernel branch adds CMA-backed large buffers to QCOMTEE;
+small buffers retain the existing allocator. Live memory tests cover 4 KiB,
+the 4 MiB boundary, the firmware size and 16 MiB, including mappings kept alive
+after their file descriptor closes.
+
+Cold-loaded version queries currently return Goodix error 1006,
+`GF_ERROR_MEMORY_COPY_FAILED`. The TA's version path copies algorithm strings
+which are populated during initialization, including a copy whose length comes
+from `strlen()`. This is different from the already initialized Android TA.
+Sensor identification and initialization still need live validation; successful
+loading alone does not establish fingerprint capture or authentication.
+
+Explicit development modes:
+
+```sh
+./qtee-memory-test /dev/tee0
+./qtee-probe --load-and-read-version /dev/tee0 /private/path/gfvermeer.elf
+./qtee-probe --probe-sensor /dev/tee0 /private/path/gfvermeer.elf
+```
+
+The last mode requires `/dev/goodix_fp` and an enabled board DT node. It loads
+its own TA, powers and resets the sensor, and sends only stock pre-detect and
+detect commands (module 1002, commands 0 and 1). It refuses to reset a sensor
+whose TA is already loaded by another client. Shutdown and device close release
+the TA, IRQ and supply. It does not capture, enroll, match, access Android
+templates, or write calibration files. This mode has host protocol tests but
+has **not yet identified the live sensor**.
+
+Host tests cover both UAPIs, CBOR credentials, valid object ID zero, signed ELF
+bounds, command envelopes, Android buffer synchronization, cleanup failures,
+missing TAs and rejection of a different TEE implementation:
 
 ```sh
 make check CC=cc KERNEL_UAPI="$PWD/build/uapi/include"
@@ -58,8 +95,8 @@ make check CC=cc KERNEL_UAPI="$PWD/build/uapi/include"
 
 ## Remaining integration
 
-Validate Linux QTEE discovery and TA loading, then sensor initialization with
-private calibration and separate Linux storage, capture, match/reject,
+Validate sensor identification, then initialization with private calibration
+and separate Linux storage, capture, match/reject,
 enrollment and cancellation. Display illumination needs the panel's local-HBM
 sequence and calibration; global brightness is insufficient. Enable
 libfprint/fprintd and desktop authentication only after those paths work.
