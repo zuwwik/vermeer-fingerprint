@@ -22,7 +22,7 @@ static int mock_munmap(void *, size_t);
 #undef close
 #undef open
 static uint8_t shared[4096];
-static bool android, fail_map, fail_invoke, bad_size;
+static bool android, fail_map, fail_invoke, bad_size, sensor_sequence;
 static int ta_status, envelope_status;
 static unsigned closes, unmaps, syncs, invocations;
 static int mock_open(const char *path, int flags, ...)
@@ -44,12 +44,14 @@ static int mock_munmap(void *p, size_t size)
 }
 static void check_command(struct command_envelope *e)
 {
-    assert(e->payload_address == 0 && e->payload_size == 44);
-    assert(e->sequence == 2 && e->time_ms == 123456);
+    bool preparing = sensor_sequence && invocations == 1;
+    assert(e->payload_address == 0 && e->payload_size == (preparing ? 40U : 44U));
+    assert(e->sequence == (preparing ? 1U : 2U) && e->time_ms == 123456);
     assert(e->extra_data == 0 && e->carveout_address == 0 && e->carveout_size == 0);
     uint32_t module, cmd;
     memcpy(&module, shared + 4, 4); memcpy(&cmd, shared + 8, 4);
-    assert(module == 1002 && cmd == 1);
+    assert(module == 1002 && cmd == (preparing ? 0U : 1U));
+    if (preparing) { uint64_t seconds; memcpy(&seconds, shared + 32, 8); assert(seconds == 123); }
     memcpy(shared + 12, &ta_status, 4);
     uint32_t result = 0x1234; memcpy(shared + 28, &result, 4);
     e->status = envelope_status;
@@ -107,7 +109,7 @@ static int run(void)
 }
 static void reset(bool use_android)
 {
-    android = use_android; fail_map = fail_invoke = bad_size = false;
+    android = use_android; fail_map = fail_invoke = bad_size = sensor_sequence = false;
     ta_status = envelope_status = 0; closes = unmaps = syncs = invocations = 0;
 }
 int main(void)
@@ -120,6 +122,13 @@ int main(void)
         reset(i); fail_map = true; assert(run() == -1 && errno == ENOMEM);
         reset(i); fail_invoke = true; assert(run() == -1 && errno == EIO);
     }
+    struct transport t = { .fd = 9 };
+    reset(false); sensor_sequence = true;
+    assert(probe_sensor(&t, 7, 123456) == 0);
+    assert(invocations == 2 && closes == 2 && unmaps == 2);
+    reset(false); sensor_sequence = true; ta_status = 1006;
+    assert(probe_sensor(&t, 7, 123456) == 1);
+    assert(invocations == 1 && closes == 1 && unmaps == 1);
     puts("Goodix envelope, memory object zero, Android synchronization and failure cleanup tests passed");
     return 0;
 }
