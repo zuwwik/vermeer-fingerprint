@@ -410,20 +410,26 @@ static int read_version(struct transport *t, uint64_t app, uint64_t time_ms)
 	return 0;
 }
 
-/* Stock SensorDetector::init/detectSensor: identify hardware, without capture. */
+/* Wake the secure SPI transport before SensorDetector::init/detectSensor. */
 static int probe_sensor(struct transport *t, uint64_t app, uint64_t time_ms)
 {
-	uint8_t prepare[40] = {}, detect[44] = {};
+	uint8_t wake[32] = {}, prepare[40] = {}, detect[44] = {};
 	uint64_t seconds = time_ms / 1000;
 	uint32_t info[4];
 
+	/* Sensor::doWakeup uses screen index 0xff and opens the secure SPI bus. */
+	command_header(wake, 1002, 9);
+	wake[29] = 0xff;
+	int ret = goodix_command(t, app, wake, sizeof(wake), 1, time_ms);
+	if (ret)
+		return report("sensor wakeup", ret);
 	command_header(prepare, 1002, 0);
 	memcpy(prepare + 32, &seconds, sizeof(seconds));
-	int ret = goodix_command(t, app, prepare, sizeof(prepare), 1, time_ms);
+	ret = goodix_command(t, app, prepare, sizeof(prepare), 2, time_ms);
 	if (ret)
 		return report("sensor pre-detect", ret);
 	command_header(detect, 1002, 1);
-	ret = goodix_command(t, app, detect, sizeof(detect), 2, time_ms);
+	ret = goodix_command(t, app, detect, sizeof(detect), 3, time_ms);
 	if (ret)
 		return report("sensor detect", ret);
 	memcpy(info, detect + 28, sizeof(info));
@@ -432,10 +438,38 @@ static int probe_sensor(struct transport *t, uint64_t app, uint64_t time_ms)
 	return 0;
 }
 
+static int initialize_sensor(struct transport *t, uint64_t app, uint64_t time_ms)
+{
+	/* SZSensor::init: header, board config, OTP metadata and an unlocked flag. */
+	uint8_t configuration[776] = {};
+	command_header(configuration, 1002, 2);
+	int ret = goodix_command(t, app, configuration, sizeof(configuration), 4, time_ms);
+	if (ret)
+		return report("initialize sensor", ret);
+	puts("sensor-initialized");
+	return 0;
+}
+
+static int initialize_algorithm(struct transport *t, uint64_t app, uint64_t time_ms)
+{
+	/* SZAlgo::init: one sensor, no optional customized algorithm data. */
+	uint8_t configuration[180] = {};
+	uint32_t sensors = 1;
+	command_header(configuration, 1001, 0);
+	memcpy(configuration + 36, &sensors, sizeof(sensors));
+	int ret = goodix_command(t, app, configuration, sizeof(configuration), 5, time_ms);
+	if (ret)
+		return report("initialize algorithm", ret);
+	puts("algorithm-initialized");
+	return read_version(t, app, time_ms);
+}
+
 int main(int argc, char **argv)
 {
 	struct transport t = { .fd = -1 };
-	bool sensor_test = argc == 4 && !strcmp(argv[1], "--probe-sensor");
+	bool algorithm_init = argc == 4 && !strcmp(argv[1], "--initialize-algorithm");
+	bool sensor_init = algorithm_init || (argc == 4 && !strcmp(argv[1], "--initialize-sensor"));
+	bool sensor_test = sensor_init || (argc == 4 && !strcmp(argv[1], "--probe-sensor"));
 	bool may_load = sensor_test || (argc == 4 && !strcmp(argv[1], "--load-and-read-version"));
 	bool owned_app = false;
 	uint64_t env = UINT64_MAX, loader = UINT64_MAX, app = UINT64_MAX;
@@ -447,7 +481,7 @@ int main(int argc, char **argv)
 
 	if (!may_load && (argc != 3 || (strcmp(argv[1], "--inspect") && strcmp(argv[1], "--read-version")))) {
 		fprintf(stderr, "Usage: %s --inspect|--read-version /dev/tee0|/dev/smcinvoke\n"
-			"       %s --load-and-read-version|--probe-sensor /dev/tee0 firmware.elf\n", argv[0], argv[0]);
+			"       %s --load-and-read-version|--probe-sensor|--initialize-sensor|--initialize-algorithm /dev/tee0 firmware.elf\n", argv[0], argv[0]);
 		return 2;
 	}
 	device = argv[2];
@@ -534,6 +568,10 @@ int main(int argc, char **argv)
 			goto out;
 		}
 		status = probe_sensor(&t, app, time_ms);
+		if (!status && sensor_init)
+			status = initialize_sensor(&t, app, time_ms);
+		if (!status && algorithm_init)
+			status = initialize_algorithm(&t, app, time_ms);
 	} else {
 		status = may_load || !strcmp(argv[1], "--read-version") ?
 			read_version(&t, app, time_ms) : 0;

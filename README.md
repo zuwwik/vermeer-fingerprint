@@ -62,12 +62,18 @@ small buffers retain the existing allocator. Live memory tests cover 4 KiB,
 the 4 MiB boundary, the firmware size and 16 MiB, including mappings kept alive
 after their file descriptor closes.
 
-Cold-loaded version queries currently return Goodix error 1006,
-`GF_ERROR_MEMORY_COPY_FAILED`. The TA's version path copies algorithm strings
-which are populated during initialization, including a copy whose length comes
-from `strlen()`. This is different from the already initialized Android TA.
-Sensor identification and initialization still need live validation; successful
-loading alone does not establish fingerprint capture or authentication.
+With the sensor DT node enabled, native wakeup, detection, sensor initialization
+and algorithm initialization succeed. Detection returns `0,9,224,192`; the last
+two fields are the sensor image dimensions. Three complete initialization and
+shutdown cycles return both driver module reference counts to zero, without
+accumulating CMA allocations. Initialized version queries return the same TA
+and algorithm versions as Android.
+
+A version query before initialization returns Goodix error 1006,
+`GF_ERROR_MEMORY_COPY_FAILED`: the algorithm version strings have not been
+populated yet. Wakeup must precede detection; the stock Vermeer wakeup command
+is module 1002, command 9. Successful initialization does not establish capture,
+enrollment or authentication.
 
 Explicit development modes:
 
@@ -75,15 +81,20 @@ Explicit development modes:
 ./qtee-memory-test /dev/tee0
 ./qtee-probe --load-and-read-version /dev/tee0 /private/path/gfvermeer.elf
 ./qtee-probe --probe-sensor /dev/tee0 /private/path/gfvermeer.elf
+./qtee-probe --initialize-sensor /dev/tee0 /private/path/gfvermeer.elf
+./qtee-probe --initialize-algorithm /dev/tee0 /private/path/gfvermeer.elf
 ```
 
-The last mode requires `/dev/goodix_fp` and an enabled board DT node. It loads
-its own TA, powers and resets the sensor, and sends only stock pre-detect and
-detect commands (module 1002, commands 0 and 1). It refuses to reset a sensor
+The sensor modes require `/dev/goodix_fp` and an enabled board DT node. They load
+their own TA, power and reset the sensor, and send stock wakeup, pre-detect and
+detect commands (module 1002, commands 9, 0 and 1). The initialization modes
+add sensor initialization (1002/2) and optionally algorithm initialization
+(1001/0), followed by a version query. They refuse to reset a sensor
 whose TA is already loaded by another client. Shutdown and device close release
 the TA, IRQ and supply. It does not capture, enroll, match, access Android
-templates, or write calibration files. This mode has host protocol tests but
-has **not yet identified the live sensor**.
+templates, or write calibration files. Algorithm initialization currently uses
+one sensor and no optional customized algorithm data; factory calibration and
+capture settings still need separate validation.
 
 Host tests cover both UAPIs, CBOR credentials, valid object ID zero, signed ELF
 bounds, command envelopes, Android buffer synchronization, cleanup failures,
@@ -95,11 +106,13 @@ make check CC=cc KERNEL_UAPI="$PWD/build/uapi/include"
 
 ## Remaining integration
 
-Validate sensor identification, then initialization with private calibration
-and separate Linux storage, capture, match/reject,
-enrollment and cancellation. Display illumination needs the panel's local-HBM
-sequence and calibration; global brightness is insufficient. Enable
-libfprint/fprintd and desktop authentication only after those paths work.
+Validate optical capture with factory calibration, separate Linux storage,
+match/reject, enrollment and cancellation. The experimental kernel contains an
+opt-in N11 local-HBM path using the stock command sequence and per-panel SMEM
+calibration, with a two-second timeout. Its DSI sequence and error cleanup have
+host tests; illumination still needs live validation. No service enables it at
+boot. Enable libfprint/fprintd and desktop authentication only after those paths
+work.
 
 ## Protocol references
 
