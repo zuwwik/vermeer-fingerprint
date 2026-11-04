@@ -1,124 +1,172 @@
 # Vermeer fingerprint bring-up
 
 Experimental native Linux support for the Goodix optical fingerprint assembly
-in Redmi K70 / Poco F6 Pro. **Enrollment and desktop authentication are not
-implemented yet.** No PAM or lock-screen configuration is installed.
+in Redmi K70 / Poco F6 Pro. Enrollment, matching and desktop authentication are
+not working yet. No PAM, lock-screen changes or automatic service are installed.
 
-The kernel resource driver lives in the `fingerprint-vermeer` branch of
-`../vermeer-fingerprint-kernel`. It provides exclusive power/reset ownership and
-pollable interrupts. Capture and matching belong to the signed `gfvermeer`
-trusted application; there is no normal-world SPI imaging driver.
+The intended integration is a Linux kernel resource driver, a native QTEE
+backend, libfprint/fprintd, and the desktop. Android HAL code and libraries are
+not runtime dependencies. Stock Android traces document the hardware protocol.
+The original signed `gfvermeer` trusted application still operates the secure
+SPI sensor and proprietary image-processing algorithm.
 
-## Verified on stock Android
+Firmware, factory calibration, private traces, images and templates are not
+included in this repository. Use firmware and calibration from the same phone.
+The tested slot-A TA is `V03.02.07.83`, with algorithm `v3.02.00.03`; older slot-B
+firmware differs.
 
-- Native, statically linked `qtee-probe` connects to compatibility loader UID 122
-  and the already loaded 64-bit `gfvermeer`, without vendor libraries.
-- Ten repeated connections close correctly; the Android fingerprint service
-  remains running.
-- The metadata query `(module 1003, command 7)` returns TA `V03.02.07.83` and
-  algorithm `v3.02.00.03` through a shared DMA buffer.
-- Stock authentication command IDs, sizes, statuses and timings were captured
-  for matches and non-matches. Images, templates and auth tokens were excluded.
+## Kernel and live verification
 
-Android currently runs slot A. The older firmware previously copied from slot B
-differs; it must be identified and validated separately. Firmware and private
-factory calibration copies are kept outside this repository.
+The kernel driver is on the `fingerprint-vermeer` branch of
+`../vermeer-fingerprint-kernel`. It provides exclusive supply/reset ownership,
+root-only `/dev/goodix_fp`, and pollable interrupts. Closing the device releases
+the resources. Native QTEE uses the upstream Linux object UAPI on `/dev/tee0`.
 
-## Build and inspect
+Verified on experimental `7.2.0-sm8550-fp2+`:
 
-Use exported Linux headers containing the upstream QTEE object UAPI:
+- The signed TA loads through compatibility loader service 122. Repeated
+  load, initialization and owned shutdown return driver reference counts to zero.
+- Detection returns `0,9,224,192`; the last two fields are image dimensions.
+  Sensor, algorithm and initialization-finished commands succeed.
+- A native, read-only callback service supplies the phone's factory files.
+  A complete initialization performs 28 reads, with no permitted file writes.
+- The N11 panel's local illumination is visible with a rendered white target.
+  Its two-second watchdog and explicit disable were tested. Host tests cover
+  the calibrated DSI sequence and transaction failures.
+- A capture command returns success and retains its image inside the TA.
+  Per-frame processing still returns `1004` (`GF_ERROR_BAD_PARAMS`), including
+  with a finger present. A successful capture command does not prove that the
+  image is usable or that a fingerprint matches.
+
+The TA image is about 15 MiB. The experimental QCOMTEE branch uses CMA for
+buffers above the buddy allocation limit; small buffers keep the existing
+allocator. Live tests cover 4 KiB, the 4 MiB boundary and 16 MiB, including
+mappings that outlive their file descriptor.
+
+A version query before algorithm initialization can return `1006`
+(`GF_ERROR_MEMORY_COPY_FAILED`), because version strings are not populated yet.
+
+## Build
+
+Export kernel headers containing the QTEE and Goodix resource UAPIs:
 
 ```sh
-make -C ../vermeer-fingerprint-kernel O=output-fp1 ARCH=arm64 \
+make -C ../vermeer-fingerprint-kernel O=output-fp2 ARCH=arm64 \
   headers_install INSTALL_HDR_PATH="$PWD/build/uapi"
 make CC=aarch64-linux-gnu-gcc KERNEL_UAPI="$PWD/build/uapi/include" LDFLAGS=-static
 ```
 
-Run as root:
+The optional `calibration-service` also requires upstream libqcomtee and QCBOR,
+built for the same target. Tested source revisions:
+
+| Dependency | Revision |
+| --- | --- |
+| [quic-teec](https://github.com/quic/quic-teec) | `736419e25a2036aac3292a10a93e394a90750ca3` |
+| [QCBOR](https://github.com/laurencelundblade/QCBOR) | `d80c5c3f6ed0235993b7f4ca6528ee3c0c5d29d5` |
+| [MINK IPC ABI reference](https://github.com/qualcomm/minkipc) | `5e3c6951d13162a262ea65ea8e8351228f092b58` |
+
+MINK IPC is a protocol reference, not an additional linked library. An example
+cross build, with these source trees checked out alongside this repository:
+
+```sh
+fp_prefix="$PWD/build/native"
+cmake -S ../QCBOR -B build/qcbor -DCMAKE_SYSTEM_NAME=Linux \
+  -DCMAKE_SYSTEM_PROCESSOR=aarch64 -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
+  -DBUILD_SHARED_LIBS=OFF -DCMAKE_INSTALL_PREFIX="$fp_prefix"
+cmake --build build/qcbor
+cmake --install build/qcbor
+cmake -S ../quic-teec -B build/qcomtee -DCMAKE_SYSTEM_NAME=Linux \
+  -DCMAKE_SYSTEM_PROCESSOR=aarch64 -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
+  -DCMAKE_C_FLAGS="-I$PWD/build/uapi/include" -DBUILD_SHARED_LIBS=OFF \
+  -DQCBOR_DIR_HINT="$fp_prefix" -DCMAKE_INSTALL_PREFIX="$fp_prefix"
+cmake --build build/qcomtee
+cmake --install build/qcomtee
+make calibration-service CC=aarch64-linux-gnu-gcc \
+  KERNEL_UAPI="$PWD/build/uapi/include" QCOMTEE_PREFIX="$fp_prefix" LDFLAGS=-static
+```
+
+## Development probes
+
+All probes require root. Inspection connects to an already loaded TA and fails
+if none is present; it never loads firmware:
 
 ```sh
 ./qtee-probe --inspect /dev/tee0
+./qtee-probe --read-version /dev/tee0
 ```
 
-`--inspect` registers a client, opens the compatibility loader and connects to
-an **already loaded** TA. It sends no fingerprint commands and does not load or
-unload firmware. A missing TA produces an error rather than triggering a load.
-
-`--read-version` additionally requests bounded version metadata. The Android
-reference backend uses `/dev/smcinvoke`; the Linux backend uses `/dev/tee0`.
-These tools are development probes, not an authentication service.
-
-## Verified on Linux
-
-On `7.2.0-sm8550-fp1+`, QTEE 5.2.0 successfully registers the native client and
-opens compatibility loader UID 122. The signed slot-A `gfvermeer` image loads
-from a shared memory object. Three repeated load/query/shutdown cycles return
-to an unloaded TA and zero QTEE module references, without new kernel errors
-or accumulating CMA allocations.
-
-The image is about 15 MiB, exceeding the kernel's 4 MiB buddy allocation limit.
-The experimental kernel branch adds CMA-backed large buffers to QCOMTEE;
-small buffers retain the existing allocator. Live memory tests cover 4 KiB,
-the 4 MiB boundary, the firmware size and 16 MiB, including mappings kept alive
-after their file descriptor closes.
-
-With the sensor DT node enabled, native wakeup, detection, sensor initialization
-and algorithm initialization succeed. Detection returns `0,9,224,192`; the last
-two fields are the sensor image dimensions. Three complete initialization and
-shutdown cycles return both driver module reference counts to zero, without
-accumulating CMA allocations. Initialized version queries return the same TA
-and algorithm versions as Android.
-
-A version query before initialization returns Goodix error 1006,
-`GF_ERROR_MEMORY_COPY_FAILED`: the algorithm version strings have not been
-populated yet. Wakeup must precede detection; the stock Vermeer wakeup command
-is module 1002, command 9. Successful initialization does not establish capture,
-enrollment or authentication.
-
-Explicit development modes:
+Only these two modes also support the Android reference transport
+`/dev/smcinvoke`. Loading and sensor operations require native Linux QTEE:
 
 ```sh
 ./qtee-memory-test /dev/tee0
-./qtee-probe --load-and-read-version /dev/tee0 /private/path/gfvermeer.elf
-./qtee-probe --probe-sensor /dev/tee0 /private/path/gfvermeer.elf
-./qtee-probe --initialize-sensor /dev/tee0 /private/path/gfvermeer.elf
-./qtee-probe --initialize-algorithm /dev/tee0 /private/path/gfvermeer.elf
+./qtee-probe --load-and-read-version /dev/tee0 /private/gfvermeer.elf
+./qtee-probe --probe-sensor /dev/tee0 /private/gfvermeer.elf
+./qtee-probe --initialize-sensor /dev/tee0 /private/gfvermeer.elf
+./qtee-probe --initialize-algorithm /dev/tee0 /private/gfvermeer.elf
 ```
 
-The sensor modes require `/dev/goodix_fp` and an enabled board DT node. They load
-their own TA, power and reset the sensor, and send stock wakeup, pre-detect and
-detect commands (module 1002, commands 9, 0 and 1). The initialization modes
-add sensor initialization (1002/2) and optionally algorithm initialization
-(1001/0), followed by a version query. They refuse to reset a sensor
-whose TA is already loaded by another client. Shutdown and device close release
-the TA, IRQ and supply. It does not capture, enroll, match, access Android
-templates, or write calibration files. Algorithm initialization currently uses
-one sensor and no optional customized algorithm data; factory calibration and
-capture settings still need separate validation.
+Sensor modes require an enabled board DT node and refuse to reset a sensor
+whose TA is already loaded by another client. They load their own TA, acquire
+the sensor, and shut down their owned instance before releasing power/reset.
 
-Host tests cover both UAPIs, CBOR credentials, valid object ID zero, signed ELF
-bounds, command envelopes, Android buffer synchronization, cleanup failures,
-missing TAs and rejection of a different TEE implementation:
+Complete initialization and capture require the factory callback service in a
+separate terminal, with private regular-file copies of the factory calibration:
+
+```sh
+./calibration-service /private/factory-calibration 60
+./qtee-probe --complete-initialization /dev/tee0 /private/gfvermeer.elf
+```
+
+The service implements bounded FS (listener 10) and GPFS (listener `0x7000`)
+reads using upstream libqcomtee callbacks. It accepts only 16 known factory
+filenames, follows no symlinks, and rejects writes, deletion and template access.
+This TA uses legacy GPFS read opcode zero and chunks up to 516084 bytes.
+Original calibration and derived `BMatrix.so`, `ExtraBMatrix.so`, `HLBMatrix.so`
+files were verified separately. The TA currently attempts to delete an extra
+matrix cache during initialization; that request is denied.
+
+Optical probes require an awake panel and idle
+`/sys/bus/mipi-dsi/devices/ae94000.dsi.0/fingerprint_hbm`. Render
+`tools/ui/illumination.qml` as the Wayland desktop user to provide the white
+optical target; it is a temporary development window, not an authentication UI.
+
+```sh
+./qtee-probe --capture-on-trigger /dev/tee0 /private/gfvermeer.elf
+./qtee-probe --analyze-on-trigger /dev/tee0 /private/gfvermeer.elf
+```
+
+These modes initialize before printing `capture-ready`. Then render the target,
+place a finger, and send the single character `c` on the probe's standard input.
+The trigger wait expires after 30 seconds; EOF, invalid input or interruption
+cancels the test. An external controller should enforce a whole-process timeout.
+The `--capture-once` and `--analyze-once` variants capture immediately after
+initialization and are useful for an unobstructed control test.
+
+The configured display profile uses the stock Vermeer fallback value five;
+`vendor.panel.display` was also absent in the Android recheck. Configuration is
+sent before algorithm initialization. The Android recheck also established
+selected-sensor wakeup, exposure level zero, and capture-state reset after
+processing; those latest corrections still need live Linux verification.
+Capture switches illumination off before per-frame processing. Analysis reports the TA status and fixed processing KPI
+metadata; it exports no image or template and writes no enrollment data.
+
+## Host checks
 
 ```sh
 make check CC=cc KERNEL_UAPI="$PWD/build/uapi/include"
+make check-calibration-service CC=cc KERNEL_UAPI="$PWD/build/uapi/include" \
+  QCOMTEE_PREFIX=/path/to/installed/libqcomtee/headers
 ```
 
-## Remaining integration
+Tests cover both transports, signed ELF bounds, object ID zero, CBOR credentials,
+command envelopes, Android DMA synchronization, illumination failures,
+interruption, trigger cancellation, and cleanup. Factory-file tests exercise
+bounds, EOF, traversal, symlinks, FIFO rejection, synthetic handles and write
+denial. A callback regression test checks output-only buffers whose incoming
+address is NULL. These checks also pass with AddressSanitizer and UBSan.
 
-Validate optical capture with factory calibration, separate Linux storage,
-match/reject, enrollment and cancellation. The experimental kernel contains an
-opt-in N11 local-HBM path using the stock command sequence and per-panel SMEM
-calibration, with a two-second timeout. Its DSI sequence and error cleanup have
-host tests; illumination still needs live validation. No service enables it at
-boot. Enable libfprint/fprintd and desktop authentication only after those paths
-work.
-
-## Protocol references
-
-- [Linux QTEE](https://docs.kernel.org/next/tee/qtee.html)
-- [Qualcomm MINK IPC](https://github.com/qualcomm/minkipc)
-- [Goodix reference port](https://github.com/wrobelda/goodix-fp-spi-linux)
-
-The reference port targets a different sensor/TA profile. Its enrollment
-commands and legacy QSEECOM kernel backend are not assumed compatible here.
+Remaining work is usable calibrated frame processing, separate Linux enrollment
+storage and match/reject, cancellation, and libfprint/fprintd integration.
+The existing [Goodix reference port](https://github.com/wrobelda/goodix-fp-spi-linux)
+targets another sensor/TA; its commands are not interchangeable with Vermeer.

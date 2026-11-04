@@ -7,6 +7,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -53,6 +55,14 @@ union smcinvoke_arg {
 #define QTEE_OBJREF_FLAG_TEE (1U << 0)
 #define QTEE_OBJREF_FLAG_MEM (1U << 2)
 #define MAX_PARAMS 10
+#define N11_ILLUMINATION "/sys/bus/mipi-dsi/devices/ae94000.dsi.0/fingerprint_hbm"
+
+static volatile sig_atomic_t interrupted;
+
+static void stop_capture(int signal_number)
+{
+	interrupted = signal_number;
+}
 
 _Static_assert(sizeof(struct smcinvoke_request) == 24, "SMCINVOKE request ABI");
 _Static_assert(sizeof(union smcinvoke_arg) == 16, "SMCINVOKE argument ABI");
@@ -438,7 +448,12 @@ static int probe_sensor(struct transport *t, uint64_t app, uint64_t time_ms)
 	return 0;
 }
 
-static int initialize_sensor(struct transport *t, uint64_t app, uint64_t time_ms)
+struct sensor_configuration {
+	uint8_t data[480];
+};
+
+static int initialize_sensor(struct transport *t, uint64_t app, uint64_t time_ms,
+			     struct sensor_configuration *returned)
 {
 	/* SZSensor::init: header, board config, OTP metadata and an unlocked flag. */
 	uint8_t configuration[776] = {};
@@ -446,6 +461,11 @@ static int initialize_sensor(struct transport *t, uint64_t app, uint64_t time_ms
 	int ret = goodix_command(t, app, configuration, sizeof(configuration), 4, time_ms);
 	if (ret)
 		return report("initialize sensor", ret);
+	uint32_t display_type;
+	memcpy(&display_type, configuration + 32 + 388, sizeof(display_type));
+	if (returned)
+		memcpy(returned->data, configuration + 32, sizeof(returned->data));
+	printf("sensor-display-type=%" PRIu32 "\n", display_type);
 	puts("sensor-initialized");
 	return 0;
 }
@@ -457,17 +477,212 @@ static int initialize_algorithm(struct transport *t, uint64_t app, uint64_t time
 	uint32_t sensors = 1;
 	command_header(configuration, 1001, 0);
 	memcpy(configuration + 36, &sensors, sizeof(sensors));
-	int ret = goodix_command(t, app, configuration, sizeof(configuration), 5, time_ms);
+	int ret = goodix_command(t, app, configuration, sizeof(configuration), 6, time_ms);
 	if (ret)
 		return report("initialize algorithm", ret);
 	puts("algorithm-initialized");
 	return read_version(t, app, time_ms);
 }
 
+static int configure_display(struct transport *t, uint64_t app, uint64_t time_ms,
+			     const struct sensor_configuration *configuration)
+{
+	/* CustomizedSensor::getDisplayType: preserve the TA's complete board config. */
+	uint8_t payload[512] = {};
+	uint32_t one = 1, display_type = 5;
+	const uint8_t panel_flags[] = { 1, 1, 6, 1, 7 };
+
+	command_header(payload, 1002, 6);
+	memcpy(payload + 32, configuration->data, sizeof(configuration->data));
+	memcpy(payload + 32 + 192, &one, sizeof(one));
+	/* Use the stock HAL's fallback when vendor.panel.display is unavailable. */
+	memcpy(payload + 32 + 388, &display_type, sizeof(display_type));
+	memcpy(payload + 32 + 420, panel_flags, sizeof(panel_flags));
+	int ret = goodix_command(t, app, payload, sizeof(payload), 5, time_ms);
+	if (ret)
+		return report("configure stock display profile", ret);
+	puts("display-profile=5 (stock HAL fallback)");
+	return 0;
+}
+
+static int set_illumination(int fd, bool enable)
+{
+	const char *value = enable ? "1\n" : "0\n";
+	ssize_t written;
+
+	if (lseek(fd, 0, SEEK_SET) < 0)
+		return -1;
+	do {
+		written = write(fd, value, 2);
+	} while (written < 0 && errno == EINTR);
+	if (written == 2)
+		return 0;
+	if (written >= 0)
+		errno = EIO;
+	return -1;
+}
+
+static int finish_initialization(struct transport *t, uint64_t app, uint64_t time_ms)
+{
+	/* InitFinishThread::threadLoop: notify the TA after sensor/algo setup. */
+	uint8_t payload[28] = {};
+	command_header(payload, 1000, 13);
+	int ret = goodix_command(t, app, payload, sizeof(payload), 7, time_ms);
+	if (ret)
+		return report("complete TA initialization", ret);
+	puts("ta-initialization-completed");
+	return 0;
+}
+
+static int await_capture_trigger(void)
+{
+	struct pollfd input = { .fd = STDIN_FILENO, .events = POLLIN };
+	char trigger;
+	int ret;
+
+	puts("capture-ready");
+	if (fflush(stdout))
+		return -1;
+	if (interrupted) {
+		errno = ECANCELED;
+		return -1;
+	}
+	ret = poll(&input, 1, 30000);
+	if (ret < 0)
+		return -1;
+	if (!ret) {
+		errno = ETIMEDOUT;
+		return -1;
+	}
+	if (input.revents & (POLLERR | POLLNVAL)) {
+		errno = EIO;
+		return -1;
+	}
+	ssize_t length = read(STDIN_FILENO, &trigger, 1);
+	if (length < 0)
+		return -1;
+	if (!length || interrupted) {
+		errno = ECANCELED;
+		return -1;
+	}
+	if (trigger != 'c') {
+		errno = EINVAL;
+		return -1;
+	}
+	return 0;
+}
+
+/* One image remains inside the signed TA; no image/template export or storage. */
+static int capture_sensor(struct transport *t, uint64_t app, uint64_t time_ms,
+			  int illumination_fd, bool analyze)
+{
+	uint8_t wake[32] = {}, exposure[28] = {}, prepare[28] = {}, capture[40] = {}, sleep[28] = {};
+	uint32_t mode = 2;
+	int ret, status = 1;
+	bool illumination_attempted = false;
+
+	/* Capture selects sensor zero; initial discovery uses the all-sensors index. */
+	command_header(wake, 1002, 9);
+	ret = goodix_command(t, app, wake, sizeof(wake), 8, time_ms);
+	if (ret) {
+		report("wake capture sensor", ret);
+		goto out;
+	}
+	/* Successful stock captures use level zero, not the constructor's default. */
+	command_header(exposure, 1002, 14);
+	ret = goodix_command(t, app, exposure, sizeof(exposure), 9, time_ms);
+	if (ret) {
+		report("set capture exposure level", ret);
+		goto out;
+	}
+	if (interrupted)
+		goto out;
+	illumination_attempted = true;
+	if (set_illumination(illumination_fd, true)) {
+		report("enable capture illumination", -1);
+		goto out;
+	}
+	if (interrupted)
+		goto out;
+	command_header(capture, 1002, 3);
+	memcpy(capture + 32, &mode, sizeof(mode));
+	ret = goodix_command(t, app, capture, sizeof(capture), 10, time_ms);
+	if (ret) {
+		report("capture command", ret);
+		goto out;
+	}
+	puts("capture-command-completed; image retained in trusted application");
+	status = interrupted ? 1 : 0;
+	if (analyze && !interrupted) {
+		uint8_t image[160] = {};
+		/* Finish illumination before spending time on image processing. */
+		if (set_illumination(illumination_fd, false)) {
+			report("disable capture illumination", -1);
+			status = 1;
+			goto out;
+		}
+		illumination_attempted = false;
+		/* SZAlgo::authImage, with this fresh TA's empty template set. */
+		command_header(image, 1001, 2);
+		/* FingerprintCore's request field at 36 defaults to one on this HAL. */
+		uint32_t one = 1;
+		memcpy(image + 36, &one, sizeof(one));
+		/* onAuthDownEvt stores its normal 0x02000000 acquisition flags at 85. */
+		image[88] = 2;
+		ret = goodix_command(t, app, image, sizeof(image), 11, time_ms);
+		printf("frame-analysis-status=%d\n", ret);
+		if (ret) {
+			report("analyze captured frame", ret);
+			status = 1;
+		}
+		/* SZAlgo's fixed KPI reply contains processing diagnostics, no image. */
+		uint8_t kpi[188] = {};
+		command_header(kpi, 1001, 4);
+		ret = goodix_command(t, app, kpi, sizeof(kpi), 12, time_ms);
+		if (ret) {
+			report("read frame processing diagnostics", ret);
+			status = 1;
+		} else {
+			for (size_t i = 28; i < sizeof(kpi); i += 4) {
+				uint32_t value;
+				memcpy(&value, kpi + i, sizeof(value));
+				if (value)
+					printf("frame-kpi[%zu]=%" PRIu32 "\n", i - 28, value);
+			}
+		}
+	}
+out:
+	if (illumination_attempted && set_illumination(illumination_fd, false)) {
+		report("disable capture illumination", -1);
+		status = 1;
+	}
+	/* Reset capture state after processing, as observed on the working device. */
+	command_header(prepare, 1002, 11);
+	ret = goodix_command(t, app, prepare, sizeof(prepare), 13, time_ms);
+	if (ret) {
+		report("reset capture state", ret);
+		status = 1;
+	}
+	/* Sensor::doSleep releases the secure SPI bus before owned TA shutdown. */
+	command_header(sleep, 1002, 8);
+	ret = goodix_command(t, app, sleep, sizeof(sleep), 14, time_ms);
+	if (ret) {
+		report("sleep after capture", ret);
+		status = 1;
+	}
+	return status;
+}
+
 int main(int argc, char **argv)
 {
 	struct transport t = { .fd = -1 };
-	bool algorithm_init = argc == 4 && !strcmp(argv[1], "--initialize-algorithm");
+	bool triggered = argc == 4 && (!strcmp(argv[1], "--analyze-on-trigger") ||
+				       !strcmp(argv[1], "--capture-on-trigger"));
+	bool analyze = argc == 4 && (!strcmp(argv[1], "--analyze-once") ||
+				     !strcmp(argv[1], "--analyze-on-trigger"));
+	bool capture_test = triggered || analyze || (argc == 4 && !strcmp(argv[1], "--capture-once"));
+	bool finish_init = capture_test || (argc == 4 && !strcmp(argv[1], "--complete-initialization"));
+	bool algorithm_init = finish_init || (argc == 4 && !strcmp(argv[1], "--initialize-algorithm"));
 	bool sensor_init = algorithm_init || (argc == 4 && !strcmp(argv[1], "--initialize-sensor"));
 	bool sensor_test = sensor_init || (argc == 4 && !strcmp(argv[1], "--probe-sensor"));
 	bool may_load = sensor_test || (argc == 4 && !strcmp(argv[1], "--load-and-read-version"));
@@ -476,12 +691,13 @@ int main(int argc, char **argv)
 	const char *device;
 	uint32_t uid = COMPAT_APPLOADER_UID, arch = 0;
 	uint8_t creds[32];
+	struct sensor_configuration configuration;
 	struct timespec now;
-	int ret, status = 1, sensor_fd = -1;
+	int ret, status = 1, sensor_fd = -1, illumination_fd = -1;
 
 	if (!may_load && (argc != 3 || (strcmp(argv[1], "--inspect") && strcmp(argv[1], "--read-version")))) {
 		fprintf(stderr, "Usage: %s --inspect|--read-version /dev/tee0|/dev/smcinvoke\n"
-			"       %s --load-and-read-version|--probe-sensor|--initialize-sensor|--initialize-algorithm /dev/tee0 firmware.elf\n", argv[0], argv[0]);
+			"       %s --load-and-read-version|--probe-sensor|--initialize-sensor|--initialize-algorithm|--complete-initialization|--capture-once|--analyze-once|--capture-on-trigger|--analyze-on-trigger /dev/tee0 firmware.elf\n", argv[0], argv[0]);
 		return 2;
 	}
 	device = argv[2];
@@ -494,9 +710,29 @@ int main(int argc, char **argv)
 		fprintf(stderr, "Loading and sensor tests require native Linux QTEE\n");
 		return 2;
 	}
+	if (sensor_test) {
+		struct sigaction action = { .sa_handler = stop_capture };
+		sigemptyset(&action.sa_mask);
+		if (sigaction(SIGINT, &action, NULL) || sigaction(SIGTERM, &action, NULL))
+			return report("capture signal handlers", -1);
+	}
+	if (capture_test) {
+		char state[3];
+		illumination_fd = open(N11_ILLUMINATION, O_RDWR | O_CLOEXEC);
+		if (illumination_fd < 0)
+			return report("open panel illumination", -1);
+		ssize_t length = read(illumination_fd, state, sizeof(state));
+		if (length != 2 || memcmp(state, "0\n", 2)) {
+			fprintf(stderr, "Panel illumination must be idle before capture\n");
+			close(illumination_fd);
+			return 1;
+		}
+	}
 	t.fd = open(device, O_RDWR | O_CLOEXEC);
-	if (t.fd < 0)
-		return report("open transport", -1);
+	if (t.fd < 0) {
+		report("open transport", -1);
+		goto out;
+	}
 	if (!t.android) {
 		struct tee_ioctl_version_data version = {};
 		ret = ioctl(t.fd, TEE_IOC_VERSION, &version);
@@ -556,6 +792,8 @@ int main(int argc, char **argv)
 		fprintf(stderr, "Malformed compatibility loader response\n");
 		goto out;
 	}
+	if (interrupted)
+		goto out;
 	printf("transport=%s service=%u app=gfvermeer architecture=%u connected\n",
 	       t.android ? "smcinvoke" : "qcomtee", uid, arch);
 	uint64_t time_ms = (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
@@ -569,13 +807,24 @@ int main(int argc, char **argv)
 		}
 		status = probe_sensor(&t, app, time_ms);
 		if (!status && sensor_init)
-			status = initialize_sensor(&t, app, time_ms);
+			status = initialize_sensor(&t, app, time_ms, &configuration);
+		if (!status && finish_init)
+			status = configure_display(&t, app, time_ms, &configuration);
 		if (!status && algorithm_init)
 			status = initialize_algorithm(&t, app, time_ms);
+		if (!status && finish_init)
+			status = finish_initialization(&t, app, time_ms);
+		/* Initialize with an unobstructed sensor before asking for a finger. */
+		if (!status && triggered && await_capture_trigger())
+			status = report("wait for capture trigger", -1);
+		if (!status && capture_test)
+			status = capture_sensor(&t, app, time_ms, illumination_fd, analyze);
 	} else {
 		status = may_load || !strcmp(argv[1], "--read-version") ?
 			read_version(&t, app, time_ms) : 0;
 	}
+	if (interrupted)
+		status = 1;
 out:
 	/* QSEECom_shutdown_app() calls op 2 on a controller it loaded itself. */
 	if (owned_app) {
@@ -585,8 +834,11 @@ out:
 	release_object(&t, app);
 	release_object(&t, loader);
 	release_object(&t, env);
-	close(t.fd);
+	if (t.fd >= 0)
+		close(t.fd);
 	if (sensor_fd >= 0)
 		close(sensor_fd);
+	if (illumination_fd >= 0)
+		close(illumination_fd);
 	return status;
 }
