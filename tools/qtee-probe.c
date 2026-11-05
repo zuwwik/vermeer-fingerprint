@@ -406,6 +406,9 @@ static int capture_sensor(struct vfp_transport *t, uint64_t app, uint64_t time_m
 			uint32_t one = 1;
 			memcpy(image + 36, &one, sizeof(one));
 			image[88] = 2;
+			int32_t unavailable = -1000;
+			memcpy(image + 144, &unavailable, sizeof(unavailable));
+			memcpy(image + 148, &unavailable, sizeof(unavailable));
 		}
 		ret = vfp_ta_command(t, app, image, enroll ? 48 : sizeof(image), 11, time_ms);
 		printf("%s-status=%d\n", enroll ? "enrollment-frame" : "frame-analysis", ret);
