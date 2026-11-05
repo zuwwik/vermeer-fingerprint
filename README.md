@@ -20,6 +20,24 @@ included in this repository. Use firmware and calibration from the same phone.
 The tested slot-A TA is `V03.02.07.83`, with algorithm `v3.02.00.03`; older slot-B
 firmware differs.
 
+## Source repositories
+
+| Repository | Component |
+| --- | --- |
+| [vermeer-fingerprint](https://github.com/zuwwik/vermeer-fingerprint) | Native backend, optical target, KDE/PAM integration and tests |
+| [vermeer-libfprint](https://github.com/zuwwik/vermeer-libfprint/tree/goodix-qsee) | Native Vermeer driver and illumination interface for libfprint/fprintd |
+| [vermeer-qtee-supplicant](https://github.com/zuwwik/vermeer-qtee-supplicant) | Linux QTEE filesystem listener transport |
+| [vermeer-mainline: fingerprint-vermeer](https://github.com/zuwwik/vermeer-mainline/tree/fingerprint-vermeer) | Kernel resource driver, board description, QTEE shared memory and panel illumination |
+
+For the relative build paths below, place the repositories next to each other:
+
+```sh
+git clone https://github.com/zuwwik/vermeer-fingerprint.git
+git clone -b goodix-qsee https://github.com/zuwwik/vermeer-libfprint.git
+git clone https://github.com/zuwwik/vermeer-qtee-supplicant.git
+git clone -b fingerprint-vermeer https://github.com/zuwwik/vermeer-mainline.git vermeer-fingerprint-kernel
+```
+
 ## Kernel and live verification
 
 The kernel driver is on the `fingerprint-vermeer` branch of
