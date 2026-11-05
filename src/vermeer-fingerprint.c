@@ -270,3 +270,41 @@ int vfp_save(struct vfp_device *d, uint32_t id)
 	memcpy(data + 32, &id, 4);
 	return command(d, data, sizeof(data), 1000, 9);
 }
+
+int vfp_list(struct vfp_device *d, struct vfp_finger fingers[VFP_MAX_FINGERS], size_t *count)
+{
+	uint8_t data[112] = {};
+	uint32_t reported;
+	if (!count) return -EINVAL;
+	*count = 0;
+	if (!d || !fingers || !d->group_selected) return -EINVAL;
+	memset(fingers, 0, VFP_MAX_FINGERS * sizeof(*fingers));
+	if (d->operation != IDLE) return -EBUSY;
+	int ret = command(d, data, sizeof(data), 1000, 7);
+	if (ret) return ret;
+	memcpy(&reported, data + 28, 4);
+	if (reported > VFP_MAX_FINGERS) return -EPROTO;
+	size_t found = 0;
+	for (unsigned i = 0; i < VFP_MAX_FINGERS; i++) {
+		uint32_t group, id;
+		memcpy(&group, data + 32 + i * 4, 4);
+		memcpy(&id, data + 72 + i * 4, 4);
+		if (!id) continue;
+		if (group != d->group) return -EPROTO;
+		for (size_t j = 0; j < found; j++)
+			if (fingers[j].finger_id == id) return -EPROTO;
+		fingers[found++] = (struct vfp_finger){ group, id };
+	}
+	if (found != reported) return -EPROTO;
+	*count = found;
+	return 0;
+}
+int vfp_remove(struct vfp_device *d, uint32_t id)
+{
+	uint8_t data[120] = {};
+	if (!d || !d->group_selected || !id) return -EINVAL;
+	if (d->operation != IDLE) return -EBUSY;
+	memcpy(data + 28, &d->group, 4);
+	memcpy(data + 32, &id, 4);
+	return command(d, data, sizeof(data), 1000, 6);
+}

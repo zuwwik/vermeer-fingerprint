@@ -1,0 +1,9 @@
+prefix=@PREFIX@
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: vermeer-fingerprint
+Description: Native Linux QTEE backend for the Vermeer optical fingerprint sensor
+Version: 0.1.0
+Libs: -L${libdir} -lvermeer-fingerprint
+Cflags: -I${includedir}

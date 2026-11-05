@@ -13,6 +13,8 @@ static ssize_t fake_write(int, const void *, size_t);
 #undef write
 static unsigned calls, writes, cancel_checks, fail, cancel_at;
 static bool enroll;
+static unsigned list_case;
+static bool listing, removing;
 static int failed_status = 1004;
 static off_t fake_lseek(int fd, off_t offset, int whence)
 { assert(fd == 13 && offset == 0 && whence == SEEK_SET); return 0; }
@@ -33,6 +35,20 @@ int vfp_ta_command(struct vfp_transport *t, uint64_t app, void *data, size_t siz
 {
 	(void)ms; assert(t->fd == 9 && app == 7 && seq == ++calls);
 	uint32_t module, op; memcpy(&module,(uint8_t *)data+4,4); memcpy(&op,(uint8_t *)data+8,4);
+	if (listing) {
+		assert(module == 1000 && op == 7 && size == 112);
+		uint32_t reported = list_case == 1 ? 11 : list_case == 4 ? 3 : 2;
+		uint32_t group = list_case == 2 ? 8 : 7, first = 42, second = list_case == 3 ? 42 : 43;
+		memcpy((uint8_t *)data+28,&reported,4);
+		memcpy((uint8_t *)data+32,&group,4); memcpy((uint8_t *)data+64,&group,4);
+		memcpy((uint8_t *)data+72,&first,4); memcpy((uint8_t *)data+104,&second,4);
+		return 0;
+	}
+	if (removing) {
+		uint32_t group, id; memcpy(&group,(uint8_t *)data+28,4); memcpy(&id,(uint8_t *)data+32,4);
+		assert(module == 1000 && op == 6 && size == 120 && group == 7 && id == 42);
+		return 0;
+	}
 	if (module == 1002) {
 		assert((op == 9 && size == 32) || (op == 14 && size == 28) ||
 		       (op == 3 && size == 40) || ((op == 11 || op == 8) && size == 28));
@@ -78,5 +94,17 @@ int main(void)
 	assert(vfp_select_group(&d,1,"/../android/") == -EINVAL && calls == 0);
 	assert(vfp_select_group(&d,1,"relative") == -EINVAL && calls == 0);
 	assert(vfp_close(NULL) == 0);
+	listing = true;
+	for (list_case = 0; list_case <= 4; list_case++) {
+		d = device(); d.operation = IDLE; d.group_selected = true; d.group = 7;
+		struct vfp_finger fingers[VFP_MAX_FINGERS]; size_t count = 99;
+		assert(vfp_list(&d,fingers,&count) == (list_case ? -EPROTO : 0));
+		assert(count == (list_case ? 0U : 2U));
+		if (!list_case) assert(fingers[0].finger_id == 42 && fingers[1].finger_id == 43);
+	}
+	listing = false; removing = true;
+	d = device(); d.operation = IDLE; d.group_selected = true; d.group = 7;
+	assert(vfp_remove(&d,0) == -EINVAL && calls == 0);
+	assert(vfp_remove(&d,42) == 0 && calls == 1);
 	puts("native backend: sample result, cancellation, illumination cleanup and save guards passed");
 }

@@ -66,3 +66,15 @@ build/test-native: tests/test-native.c src/vermeer-fingerprint.c src/qtee-wire.h
 
 native-test: tools/native-test.c src/vermeer-fingerprint.c src/qtee-wire.c src/qtee-wire.h include/vermeer-fingerprint.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $(filter %.c,$^) -o $@
+
+PREFIX ?= /usr
+LIBDIR ?= $(PREFIX)/lib
+INCLUDEDIR ?= $(PREFIX)/include
+DESTDIR ?=
+.PHONY: install-native
+install-native: libvermeer-fingerprint.so.0
+	install -d $(DESTDIR)$(LIBDIR)/pkgconfig $(DESTDIR)$(INCLUDEDIR)
+	install -m 0755 libvermeer-fingerprint.so.0 $(DESTDIR)$(LIBDIR)/
+	ln -sf libvermeer-fingerprint.so.0 $(DESTDIR)$(LIBDIR)/libvermeer-fingerprint.so
+	install -m 0644 include/vermeer-fingerprint.h $(DESTDIR)$(INCLUDEDIR)/
+	sed -e 's|@PREFIX@|$(PREFIX)|g' -e 's|@LIBDIR@|$(LIBDIR)|g' -e 's|@INCLUDEDIR@|$(INCLUDEDIR)|g' packaging/vermeer-fingerprint.pc.in > $(DESTDIR)$(LIBDIR)/pkgconfig/vermeer-fingerprint.pc
