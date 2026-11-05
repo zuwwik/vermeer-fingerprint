@@ -36,15 +36,32 @@ Window {
         visible: window.height > window.width
         MouseArea {
             anchors.fill: parent
+            id: touchArea
             onPressed: (mouse) => {
                 let dx = mouse.x - width / 2
                 let dy = mouse.y - height / 2
                 if (dx * dx + dy * dy <= width * width / 4) {
                     window.touches++
                     console.log("FP_FINGER_DOWN")
+                    contactTimer.restart()
                 }
             }
-            onReleased: console.log("FP_FINGER_UP")
+            onReleased: {
+                contactTimer.stop()
+                console.log("FP_FINGER_UP")
+            }
+            onCanceled: {
+                contactTimer.stop()
+                console.log("FP_FINGER_UP")
+            }
+            Timer {
+                id: contactTimer
+                interval: 150
+                onTriggered: {
+                    if (touchArea.pressed)
+                        console.log("FP_FINGER_READY")
+                }
+            }
         }
     }
     Timer { interval: 120000; running: true; onTriggered: Qt.quit() }

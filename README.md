@@ -38,7 +38,9 @@ Verified on experimental `7.2.0-sm8550-fp2+`:
   reboot. Images and template contents stay inside the signed TA or its private
   sealed-object store; they are not printed or committed.
 - Incomplete contact can produce `1141` (not matched / not live finger). A
-  subsequent deliberate placement matched. Retry behavior still needs work.
+  150 ms stable-contact trigger then produced five matches in five enrolled-finger
+  attempts and five ordinary non-matches with another finger. These are small
+  functional samples, not a measured false-accept/false-reject rate.
 - Empty-template analysis can return `1004`; that code alone did not establish
   that the earlier captures were unusable.
 - Factory calibration must stay immutable during these tests. Allowing the TA
@@ -198,6 +200,29 @@ the enrollment session. A new verification invocation reloads the TA and reads
 the saved object. Verification succeeds only if processing succeeds and returns
 a nonzero finger identifier. Missing identifiers and failed saves are errors.
 No identifiers are accepted merely because capture itself succeeded.
+
+## Native backend library (development)
+
+`include/vermeer-fingerprint.h` exposes an opaque, single-owner native C backend
+for libfprint integration. It shares the tested QTEE transport with the probe;
+there are no shell commands, Android HAL calls or global signal handlers in the
+library. Errors are negative errno or positive Goodix statuses. Enrollment is
+root-authorized and opt-in. Caller-selected groups remain inside the separate
+filesystem listener state root.
+
+```sh
+make libvermeer-fingerprint.so.0 CC=cc KERNEL_UAPI=/path/to/uapi/include
+make native-test CC=aarch64-linux-gnu-gcc KERNEL_UAPI=/path/to/uapi/include LDFLAGS=-static
+```
+
+The caller must serialize operations, provide a rendered illumination target,
+wait for stable physical contact, and enforce authorization and timeouts.
+Cancellation is checked between hardware operations; the library switches local
+illumination off before returning from a sample. Cancel the operation before
+closing; close also cancels, unloads only its owned TA and releases all resources.
+A completed enrollment identifier must match the last accepted sample before a
+save is permitted. Live native-library initialization and close succeed on fp2.
+This library is not yet connected to the system fprintd service.
 
 ## Host checks
 

@@ -12,6 +12,7 @@ static int mock_ioctl(int fd, unsigned long request, ...);
 #define close mock_close
 #define ioctl mock_ioctl
 #define main probe_main
+#include "../src/qtee-wire.c"
 #include "../tools/qtee-probe.c"
 #undef main
 #undef ioctl
@@ -123,7 +124,7 @@ int main(void)
 {
 	uint8_t data[32];
 	const uint8_t expected[] = { 0xa2, 1, 0x19, 3, 0xe8, 6, 0x1a, 0, 1, 0, 0 };
-	assert(credentials(data, 1000, 65536) == sizeof(expected));
+	assert(vfp_tee_credentials(data, 1000, 65536) == sizeof(expected));
 	assert(!memcmp(data, expected, sizeof(expected)));
 	assert(cbor_uint(data, 23) == 1 && data[0] == 23);
 	assert(cbor_uint(data, 24) == 2 && data[0] == 24 && data[1] == 24);
@@ -134,6 +135,6 @@ int main(void)
 	run(false, true, false);
 	run(true, false, false);
 	run(true, false, true);
-	puts("probe UAPI, credentials, cleanup and rejection tests passed");
+	puts("probe UAPI, vfp_tee_credentials, cleanup and rejection tests passed");
 	return 0;
 }

@@ -2,3 +2,5 @@
 /qtee-memory-test
 /calibration-service
 /build/
+/native-test
+/libvermeer-fingerprint.so*

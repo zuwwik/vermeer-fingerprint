@@ -23,6 +23,7 @@ static ssize_t mock_read(int, void *, size_t);
 #define poll mock_poll
 #define read mock_read
 #define main probe_main
+#include "../src/qtee-wire.c"
 #include "../tools/qtee-probe.c"
 #undef main
 #undef mmap
@@ -97,7 +98,7 @@ static ssize_t mock_write(int fd, const void *data, size_t size)
     if (interrupt_on_enable && panel_writes == 1) interrupted = SIGINT;
     return 2;
 }
-static void check_command(struct command_envelope *e)
+static void check_command(struct vfp_command_envelope *e)
 {
     if (linux_session || enrollment_sequence) {
         assert(invocations <= expected_count);
@@ -239,9 +240,9 @@ static int mock_ioctl(int fd, unsigned long request, ...)
 static int run(void)
 {
     uint8_t command[44] = {};
-    struct transport t = { .fd = 9, .android = android };
-    command_header(command, 1002, 1);
-    int ret = goodix_command(&t, 7, command, sizeof(command), 2, 123456);
+    struct vfp_transport t = { .fd = 9, .android = android };
+    vfp_command_header(command, 1002, 1);
+    int ret = vfp_ta_command(&t, 7, command, sizeof(command), 2, 123456);
     if (!ret) { uint32_t value; memcpy(&value, command + 28, 4); assert(value == 0x1234); }
     assert(closes == (android ? 2U : 1U));
     assert(unmaps == (fail_map ? 0U : 1U));
@@ -263,7 +264,7 @@ static void reset(bool use_android)
 static void test_capture(void)
 {
     const unsigned normal[] = {9, 14, 3, 11, 8};
-    struct transport t = { .fd = 9 };
+    struct vfp_transport t = { .fd = 9 };
     reset(false); capture_sequence = true;
     memcpy(expected_commands, normal, sizeof(normal)); expected_count = 5;
     assert(capture_sensor(&t, 7, 123456, 13, false, NULL) == 0);
@@ -327,7 +328,7 @@ int main(void)
         reset(i); fail_map = true; assert(run() == -1 && errno == ENOMEM);
         reset(i); fail_invoke = true; assert(run() == -1 && errno == EIO);
     }
-    struct transport t = { .fd = 9 };
+    struct vfp_transport t = { .fd = 9 };
     reset(false); sensor_sequence = true;
     assert(probe_sensor(&t, 7, 123456) == 0);
     assert(invocations == 3 && closes == 3 && unmaps == 3);

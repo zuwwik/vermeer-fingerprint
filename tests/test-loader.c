@@ -18,6 +18,7 @@ static int mock_munmap(void *, size_t);
 #define mmap mock_mmap
 #define munmap mock_munmap
 #define main probe_main
+#include "../src/qtee-wire.c"
 #include "../tools/qtee-probe.c"
 #undef main
 #undef mmap
@@ -99,8 +100,8 @@ static void reset(void)
 }
 static int load(uint64_t *app)
 {
-    struct transport t = { .fd = 12 };
-    return load_application(&t, 6, "image.elf", app);
+    struct vfp_transport t = { .fd = 12 };
+    return vfp_ta_load(&t, 6, "image.elf", app);
 }
 int main(void)
 {
