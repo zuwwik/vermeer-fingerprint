@@ -245,3 +245,46 @@ integration with compositor illumination support. No PAM or lock-screen change
 is installed by these probes.
 The existing [Goodix reference port](https://github.com/wrobelda/goodix-fp-spi-linux)
 targets another sensor/TA; its commands are not interchangeable with Vermeer.
+
+## Desktop integration in development
+
+The `goodixvermeer` driver in `../vermeer-libfprint` connects the native C backend
+to libfprint and unmodified fprintd. Isolated fprintd tests verified a 15-stage
+enrollment for the desktop user, a positive `verify-match`, a negative
+`verify-no-match`, and cancellation with all sensor/TEE references released.
+Listing the saved template also succeeds through the native API. Delete commands
+have host protocol tests; a live delete test is still pending.
+
+`tools/desktop` is a Qt session component that renders the optical target.
+It reports stable physical contact only after a rendered frame. It never accepts
+or supplies a fingerprint match or an enrollment authorization result. The
+libfprint driver receives those results directly from the signed TA and checks
+the identified finger against the caller's libfprint gallery.
+
+The D-Bus illumination endpoint is `/org/vermeer/Fingerprint/Illumination0` on
+fprintd's system-bus connection, with interface
+`org.vermeer.Fingerprint.Illumination1`. Requests carry an operation generation.
+Only users with an active local graphical session may report contact. Stale
+presses are rejected; late releases are harmless. Callback tests cover inactive,
+remote and missing display sessions, stale generations, release races and
+cancellation on a private test bus.
+
+The optional KDE frontend uses the compositor's
+[kde-lockscreen-overlay-v1 protocol](https://invent.kde.org/libraries/plasma-wayland-protocols/-/blob/master/src/protocols/kde-lockscreen-overlay-v1.xml).
+It displays the target without taking keyboard focus. Geometry is transformed
+from the panel's natural portrait coordinates. The Qt Wayland surface wrapper
+uses Qt's private native interface and must be rebuilt with the installed Qt
+version. Builds without this optional integration can provide the unlocked
+session target; other compositors need their own lock-screen frontend. Locked
+KDE operation and persistent deployment are still being validated.
+
+`packaging/` contains the D-Bus permission, on-demand filesystem listener unit,
+fprintd configuration and a Nura/Alpine `kde-fingerprint` PAM profile. The latter
+uses the distribution's `base-account`, `base-password` and `base-session`
+profiles. Installing these files requires a device-specific deployment; do not
+copy a PAM profile to an unrelated distribution. Existing password authentication
+is a separate profile.
+
+Calibration copies must be mounted read-only in the listener's filesystem
+namespace. Enrollment objects belong in a private Linux state directory. Do not
+publish firmware, calibration, `/var/lib/fprint` data or sealed TA objects.

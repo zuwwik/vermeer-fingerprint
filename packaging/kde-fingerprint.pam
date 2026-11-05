@@ -1,0 +1,6 @@
+#%PAM-1.0
+# Nura/Alpine: use the distribution's existing account/session policies.
+auth       required    pam_fprintd.so
+account    include     base-account
+password   include     base-password
+session    include     base-session
