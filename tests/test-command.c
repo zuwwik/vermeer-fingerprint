@@ -39,9 +39,14 @@ static bool android, fail_map, fail_invoke, bad_size, sensor_sequence, sensor_in
 static int ta_status, envelope_status;
 static unsigned closes, unmaps, syncs, invocations;
 static bool capture_sequence, interrupt_on_enable;
+static bool enroll_frame;
 static bool display_configuration;
 static bool completing_init;
+static bool linux_session;
+static bool enrollment_sequence, enrollment_policy, zero_challenge;
 static unsigned panel_writes, fail_panel_write, fail_command;
+static unsigned cleanup_fail_command;
+static int command_failure = 1004;
 static unsigned expected_commands[7], expected_count;
 static int trigger_result = 1;
 static short trigger_events = POLLIN;
@@ -94,6 +99,33 @@ static ssize_t mock_write(int fd, const void *data, size_t size)
 }
 static void check_command(struct command_envelope *e)
 {
+    if (linux_session || enrollment_sequence) {
+        assert(invocations <= expected_count);
+        const unsigned command = expected_commands[invocations - 1];
+        uint32_t module, actual, id;
+        memcpy(&module, shared + 4, 4); memcpy(&actual, shared + 8, 4);
+        assert(module == 1000 && actual == command);
+        assert(e->payload_size == (command == 0 ? 288U : command == 1 ? 48U : command == 2 ? 40U : command == 3 ? 108U : command == 9 ? 36U : 28U));
+        assert(e->sequence == (command == 0 ? 8U : command == 1 ? 9U : command == 2 ? 11U : command == 3 ? 12U : command == 4 ? 13U : command == 9 ? 15U : 10U));
+        if (command == 0 || command == 1 || command == 3 || command == 9) {
+            memcpy(&id, shared + 28, 4); assert(id == 0x564d0001);
+            if (command == 0) assert(!strcmp((char *)shared + 32, "/vermeer-linux-test/"));
+            if (command == 1) for (unsigned i = 32; i < 48; i++) assert(shared[i] == 0);
+        }
+        if (command == 9) { uint32_t fid; memcpy(&fid, shared + 32, 4); assert(fid == 0x12345678); }
+        const uint64_t challenge = UINT64_C(0x1122334455667788);
+        if (command == 2 && !zero_challenge) memcpy(shared + 32, &challenge, sizeof(challenge));
+        if (command == 3) {
+            uint64_t value;
+            assert(shared[32] == 0 && shared[33] == 0);
+            memcpy(&value, shared + 34, 8); assert(value == challenge);
+            memcpy(&value, shared + 42, 8); assert(value == UINT64_C(0x564d000100000001));
+            for (unsigned i = 50; i < 108; i++) assert(shared[i] == 0);
+        }
+        int32_t result = invocations == fail_command ? command_failure : invocations == cleanup_fail_command ? 1004 : 0;
+        memcpy(shared + 12, &result, 4);
+        return;
+    }
     if (completing_init) {
         uint32_t header[2]; memcpy(header, shared + 4, sizeof(header));
         assert(e->payload_size == 28 && e->sequence == 7);
@@ -107,9 +139,11 @@ static void check_command(struct command_envelope *e)
         memcpy(&value, shared + 8, 4); assert(value == 6);
         memcpy(&value, shared + 32 + 192, 4); assert(value == 1);
         memcpy(&value, shared + 32 + 388, 4); assert(value == 5);
+        if (enrollment_policy) { memcpy(&value, shared + 32 + 28, 4); assert(value == 0); }
         assert(!memcmp(shared + 32 + 420, (uint8_t[]){1,1,6,1,7}, 5));
         for (unsigned i = 0; i < 480; i++) {
             if ((i >= 192 && i < 196) || (i >= 388 && i < 392) || (i >= 420 && i < 425)) continue;
+            if (enrollment_policy && i >= 28 && i < 32) continue;
             assert(shared[32 + i] == (uint8_t)i);
         }
         return;
@@ -118,11 +152,11 @@ static void check_command(struct command_envelope *e)
         uint32_t module, command, mode, retry;
         assert(invocations <= expected_count);
         memcpy(&module, shared + 4, 4); memcpy(&command, shared + 8, 4);
-        assert(module == (command == 2 || command == 4 ? 1001U : 1002U) && command == expected_commands[invocations - 1]);
+        assert(module == (command == 1 || command == 2 || command == 4 ? 1001U : 1002U) && command == expected_commands[invocations - 1]);
         assert(e->payload_address == 0 && e->time_ms == 123456);
         assert(e->extra_data == 0 && e->carveout_address == 0 && e->carveout_size == 0);
-        assert(e->payload_size == (command == 4 ? 188U : command == 2 ? 160U : command == 3 ? 40U : command == 9 ? 32U : 28U));
-        assert(e->sequence == (command == 9 ? 8U : command == 14 ? 9U : command == 3 ? 10U : command == 2 ? 11U : command == 4 ? 12U : command == 11 ? 13U : 14U));
+        assert(e->payload_size == (command == 1 ? 48U : command == 4 ? 188U : command == 2 ? 160U : command == 3 ? 40U : command == 9 ? 32U : 28U));
+        assert(e->sequence == (command == 9 ? 8U : command == 14 ? 9U : command == 3 ? 10U : command == 1 || command == 2 ? 11U : command == 4 ? 12U : command == 11 ? 13U : 14U));
         if (command == 2) {
             uint32_t one; memcpy(&one, shared + 36, sizeof(one));
             assert(panel_writes == 2 && shared[88] == 2 && one == 1);
@@ -131,9 +165,15 @@ static void check_command(struct command_envelope *e)
         if (command == 14) assert(shared[16] == 0);
         if (command == 3) {
             memcpy(&retry, shared + 28, 4); memcpy(&mode, shared + 32, 4);
-            assert(mode == 2 && retry == 0 && panel_writes == 1);
+            assert(mode == (enroll_frame ? 1U : 2U) && retry == 0 && panel_writes == 1);
         }
-        int32_t result = invocations == fail_command ? 1004 : 0;
+        if (command == 1) {
+            assert(enroll_frame && panel_writes == 2);
+            for (unsigned i = 28; i < 48; i++) assert(shared[i] == 0);
+            uint32_t fid = 0x12345678; memcpy(shared + 32, &fid, sizeof(fid));
+            uint16_t remaining = 14; memcpy(shared + 40, &remaining, sizeof(remaining));
+        }
+        int32_t result = invocations == fail_command ? command_failure : invocations == cleanup_fail_command ? 1004 : 0;
         memcpy(shared + 12, &result, 4);
         return;
     }
@@ -212,9 +252,11 @@ static void reset(bool use_android)
 {
     android = use_android; fail_map = fail_invoke = bad_size = sensor_sequence = false;
     sensor_init = algorithm_init = false;
-    capture_sequence = interrupt_on_enable = display_configuration = false;
-    completing_init = false;
+    capture_sequence = interrupt_on_enable = display_configuration = enroll_frame = false;
+    completing_init = linux_session = false;
+    enrollment_sequence = enrollment_policy = zero_challenge = false;
     panel_writes = fail_panel_write = fail_command = expected_count = 0;
+    cleanup_fail_command = 0; command_failure = 1004;
     interrupted = 0;
     ta_status = envelope_status = 0; closes = unmaps = syncs = invocations = 0;
 }
@@ -224,14 +266,14 @@ static void test_capture(void)
     struct transport t = { .fd = 9 };
     reset(false); capture_sequence = true;
     memcpy(expected_commands, normal, sizeof(normal)); expected_count = 5;
-    assert(capture_sensor(&t, 7, 123456, 13, false) == 0);
+    assert(capture_sensor(&t, 7, 123456, 13, false, NULL) == 0);
     assert(invocations == 5 && closes == 5 && unmaps == 5 && panel_writes == 2);
     for (unsigned fail = 1; fail <= 5; fail++) {
         reset(false); capture_sequence = true; fail_command = fail;
         unsigned prefix = fail < 3 ? fail : 3;
         memcpy(expected_commands, normal, prefix * sizeof(unsigned));
         expected_commands[prefix] = 11; expected_commands[prefix + 1] = 8; expected_count = prefix + 2;
-        assert(capture_sensor(&t, 7, 123456, 13, false) == 1);
+        assert(capture_sensor(&t, 7, 123456, 13, false, NULL) == 1);
         assert(invocations == expected_count && closes == expected_count && unmaps == expected_count);
         assert(panel_writes == (fail >= 3 ? 2U : 0U));
     }
@@ -239,17 +281,39 @@ static void test_capture(void)
         reset(false); capture_sequence = true; fail_panel_write = fail;
         memcpy(expected_commands, normal, sizeof(normal)); expected_count = 5;
         if (fail == 1) { expected_commands[2] = 11; expected_commands[3] = 8; expected_count = 4; }
-        assert(capture_sensor(&t, 7, 123456, 13, false) == 1);
+        assert(capture_sensor(&t, 7, 123456, 13, false, NULL) == 1);
         assert(invocations == expected_count && panel_writes == 2);
     }
     reset(false); capture_sequence = interrupt_on_enable = true;
     memcpy(expected_commands, (unsigned[]){9, 14, 11, 8}, 4 * sizeof(unsigned)); expected_count = 4;
-    assert(capture_sensor(&t, 7, 123456, 13, false) == 1);
+    assert(capture_sensor(&t, 7, 123456, 13, false, NULL) == 1);
     assert(invocations == 4 && panel_writes == 2);
     for (unsigned fail = 0; fail <= 2; fail++) {
         reset(false); capture_sequence = true; fail_command = fail ? fail + 3 : 0;
         memcpy(expected_commands, (unsigned[]){9, 14, 3, 2, 4, 11, 8}, 7 * sizeof(unsigned)); expected_count = 7;
-        assert(capture_sensor(&t, 7, 123456, 13, true) == (fail != 0));
+        assert(capture_sensor(&t, 7, 123456, 13, true, NULL) == (fail != 0));
+        assert(invocations == 7 && panel_writes == 2 && closes == 7 && unmaps == 7);
+    }
+    for (unsigned fail = 0; fail <= 1; fail++) {
+        reset(false); capture_sequence = enroll_frame = true; fail_command = fail ? 4 : 0;
+        memcpy(expected_commands, (unsigned[]){9, 14, 3, 1, 4, 11, 8}, 7 * sizeof(unsigned)); expected_count = 7;
+        assert(capture_sensor(&t, 7, 123456, 13, ENROLL_IMAGE, NULL) == (int)fail);
+        assert(invocations == 7 && panel_writes == 2 && closes == 7 && unmaps == 7);
+    }
+    reset(false); capture_sequence = enroll_frame = true;
+    memcpy(expected_commands, (unsigned[]){9, 14, 3, 1, 4, 11, 8}, 7 * sizeof(unsigned)); expected_count = 7;
+    struct frame_result enrolled;
+    assert(capture_sensor(&t, 7, 123456, 13, ENROLL_IMAGE, &enrolled) == 0);
+    assert(enrolled.remaining == 14 && enrolled.finger_id == 0x12345678 && !enrolled.retryable);
+    for (unsigned retry_status = 0; retry_status < 2; retry_status++)
+    for (unsigned cleanup = 0; cleanup <= 7; cleanup++) {
+        if (cleanup && cleanup < 5) continue;
+        reset(false); capture_sequence = enroll_frame = true;
+        fail_command = 4; command_failure = retry_status ? 1047 : 1011; cleanup_fail_command = cleanup;
+        memcpy(expected_commands, (unsigned[]){9, 14, 3, 1, 4, 11, 8}, 7 * sizeof(unsigned)); expected_count = 7;
+        struct frame_result result;
+        assert(capture_sensor(&t, 7, 123456, 13, ENROLL_IMAGE, &result) == 1);
+        assert(result.retryable == (cleanup == 0));
         assert(invocations == 7 && panel_writes == 2 && closes == 7 && unmaps == 7);
     }
 }
@@ -276,15 +340,44 @@ int main(void)
     reset(false); sensor_init = true;
     assert(initialize_sensor(&t, 7, 123456, NULL) == 0);
     assert(invocations == 1 && closes == 1 && unmaps == 1);
-    reset(false); display_configuration = true;
     struct sensor_configuration configuration;
     for (unsigned i = 0; i < sizeof(configuration.data); i++) configuration.data[i] = i;
-    assert(configure_display(&t, 7, 123456, &configuration) == 0);
-    assert(invocations == 1 && closes == 1 && unmaps == 1);
+    for (unsigned policy = 0; policy < 2; policy++) {
+        reset(false); display_configuration = true; enrollment_policy = policy;
+        assert(configure_sensor(&t, 7, 123456, &configuration, policy) == 0);
+        assert(invocations == 1 && closes == 1 && unmaps == 1);
+    }
     reset(false); completing_init = true;
     assert(finish_initialization(&t, 7, 123456) == 0);
     assert(invocations == 1 && closes == 1 && unmaps == 1);
     test_capture();
+    for (unsigned fail = 0; fail <= 3; fail++) {
+        reset(false); linux_session = true; fail_command = fail;
+        expected_commands[0] = 0; expected_commands[1] = 1; expected_commands[2] = 8; expected_count = 3;
+        if (fail == 1) { expected_commands[1] = 8; expected_count = 2; }
+        assert(probe_linux_session(&t, 7, 123456) == (fail != 0));
+        assert(invocations == expected_count && closes == expected_count && unmaps == expected_count);
+    }
+    for (unsigned fail = 0; fail <= 5; fail++) {
+        reset(false); enrollment_sequence = true; fail_command = fail;
+        memcpy(expected_commands, (unsigned[]){0, 2, 3, 8, 4}, 5 * sizeof(unsigned)); expected_count = 5;
+        if (fail == 1) { expected_commands[1] = 8; expected_commands[2] = 4; expected_count = 3; }
+        if (fail == 2) { expected_commands[2] = 8; expected_commands[3] = 4; expected_count = 4; }
+        assert(probe_linux_enrollment(&t, 7, 123456) == (fail != 0));
+        assert(invocations == expected_count && closes == expected_count && unmaps == expected_count);
+    }
+    reset(false); enrollment_sequence = zero_challenge = true;
+    memcpy(expected_commands, (unsigned[]){0, 2, 8, 4}, 4 * sizeof(unsigned)); expected_count = 4;
+    assert(probe_linux_enrollment(&t, 7, 123456) == 1);
+    assert(invocations == 4 && closes == 4 && unmaps == 4);
+    reset(false); linux_session = true;
+    assert(save_linux_template(&t, 7, 123456, 0) == 1 && invocations == 0);
+    for (unsigned fail = 0; fail <= 1; fail++) {
+        reset(false); linux_session = true; fail_command = fail;
+        expected_commands[0] = 9; expected_count = 1;
+        assert(save_linux_template(&t, 7, 123456, 0x12345678) == (int)fail);
+        assert(invocations == 1 && closes == 1 && unmaps == 1);
+    }
     assert(await_capture_trigger() == 0);
     trigger_result = 0; assert(await_capture_trigger() == -1 && errno == ETIMEDOUT);
     trigger_result = -1; assert(await_capture_trigger() == -1 && errno == EINTR);

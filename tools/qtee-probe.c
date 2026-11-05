@@ -484,8 +484,9 @@ static int initialize_algorithm(struct transport *t, uint64_t app, uint64_t time
 	return read_version(t, app, time_ms);
 }
 
-static int configure_display(struct transport *t, uint64_t app, uint64_t time_ms,
-			     const struct sensor_configuration *configuration)
+static int configure_sensor(struct transport *t, uint64_t app, uint64_t time_ms,
+			    const struct sensor_configuration *configuration,
+			    bool linux_enrollment)
 {
 	/* CustomizedSensor::getDisplayType: preserve the TA's complete board config. */
 	uint8_t payload[512] = {};
@@ -498,10 +499,19 @@ static int configure_display(struct transport *t, uint64_t app, uint64_t time_ms
 	/* Use the stock HAL's fallback when vendor.panel.display is unavailable. */
 	memcpy(payload + 32 + 388, &display_type, sizeof(display_type));
 	memcpy(payload + 32 + 420, panel_flags, sizeof(panel_flags));
+	if (linux_enrollment) {
+		/* This root-only Linux test authorizes enrollment in normal world.
+		 * The setting affects our owned TA instance, not stored firmware.
+		 */
+		uint32_t require_hardware_token = 0;
+		memcpy(payload + 32 + 28, &require_hardware_token, sizeof(require_hardware_token));
+	}
 	int ret = goodix_command(t, app, payload, sizeof(payload), 5, time_ms);
 	if (ret)
 		return report("configure stock display profile", ret);
 	puts("display-profile=5 (stock HAL fallback)");
+	if (linux_enrollment)
+		puts("enrollment-authorization=linux-root");
 	return 0;
 }
 
@@ -572,14 +582,146 @@ static int await_capture_trigger(void)
 	return 0;
 }
 
+static int select_linux_group(struct transport *t, uint64_t app, uint64_t time_ms)
+{
+	/* A separate Linux namespace; never select Android's group. */
+	const uint32_t group_id = 0x564d0001;
+	const char root[] = "/vermeer-linux-test/";
+	uint8_t group[288] = {};
+	int ret;
+
+	command_header(group, 1000, 0);
+	memcpy(group + 28, &group_id, sizeof(group_id));
+	memcpy(group + 32, root, sizeof(root));
+	ret = goodix_command(t, app, group, sizeof(group), 8, time_ms);
+	printf("linux-test-group-status=%d\n", ret);
+	if (ret)
+		return report("select isolated test group", ret);
+	return 0;
+}
+
+static int start_linux_session(struct transport *t, uint64_t app, uint64_t time_ms)
+{
+	const uint32_t group_id = 0x564d0001;
+	uint8_t auth[48] = {};
+	int ret = select_linux_group(t, app, time_ms);
+	if (ret)
+		return ret;
+	command_header(auth, 1000, 1);
+	memcpy(auth + 28, &group_id, sizeof(group_id));
+	ret = goodix_command(t, app, auth, sizeof(auth), 9, time_ms);
+	printf("linux-test-session-status=%d\n", ret);
+	return ret ? report("start isolated test session", ret) : 0;
+}
+
+static int cancel_linux_session(struct transport *t, uint64_t app, uint64_t time_ms)
+{
+	uint8_t cancel[28] = {};
+	int ret;
+
+	command_header(cancel, 1000, 8);
+	ret = goodix_command(t, app, cancel, sizeof(cancel), 10, time_ms);
+	if (ret)
+		return report("cancel isolated test session", ret);
+	puts("linux-test-session-cancelled");
+	return 0;
+}
+
+static int probe_linux_session(struct transport *t, uint64_t app, uint64_t time_ms)
+{
+	int status = start_linux_session(t, app, time_ms);
+	if (cancel_linux_session(t, app, time_ms))
+		status = 1;
+	return status;
+}
+
+static int start_linux_enrollment(struct transport *t, uint64_t app, uint64_t time_ms)
+{
+	const uint32_t group_id = 0x564d0001;
+	const uint64_t test_identity = UINT64_C(0x564d000100000001);
+	uint8_t before[40] = {}, enrollment[108] = {};
+	uint64_t challenge;
+	int ret;
+
+	if (select_linux_group(t, app, time_ms))
+		return 1;
+	command_header(before, 1000, 2);
+	ret = goodix_command(t, app, before, sizeof(before), 11, time_ms);
+	if (ret)
+		return report("prepare Linux enrollment", ret);
+	memcpy(&challenge, before + 32, sizeof(challenge));
+	if (!challenge) {
+		errno = EPROTO;
+		return report("missing enrollment challenge", -1);
+	}
+	command_header(enrollment, 1000, 3);
+	memcpy(enrollment + 28, &group_id, sizeof(group_id));
+	/* Only the fresh challenge and Linux test identity are supplied. The
+	 * hardware-token check must already be disabled by configure_sensor().
+	 */
+	memcpy(enrollment + 34, &challenge, sizeof(challenge));
+	memcpy(enrollment + 42, &test_identity, sizeof(test_identity));
+	ret = goodix_command(t, app, enrollment, sizeof(enrollment), 12, time_ms);
+	printf("linux-test-enrollment-status=%d\n", ret);
+	return ret ? report("begin Linux-authorized enrollment", ret) : 0;
+}
+
+static int finish_linux_enrollment(struct transport *t, uint64_t app, uint64_t time_ms)
+{
+	uint8_t after[28] = {};
+	int status = cancel_linux_session(t, app, time_ms);
+	command_header(after, 1000, 4);
+	int ret = goodix_command(t, app, after, sizeof(after), 13, time_ms);
+	if (ret) {
+		report("clear Linux enrollment challenge", ret);
+		status = 1;
+	}
+	return status;
+}
+
+static int probe_linux_enrollment(struct transport *t, uint64_t app, uint64_t time_ms)
+{
+	int status = start_linux_enrollment(t, app, time_ms);
+	if (finish_linux_enrollment(t, app, time_ms))
+		status = 1;
+	return status;
+}
+
+static int save_linux_template(struct transport *t, uint64_t app, uint64_t time_ms,
+                               uint32_t finger_id)
+{
+	const uint32_t group_id = 0x564d0001;
+	uint8_t payload[36] = {};
+	if (!finger_id) {
+		errno = EPROTO;
+		return report("missing completed enrollment identifier", -1);
+	}
+	command_header(payload, 1000, 9);
+	memcpy(payload + 28, &group_id, sizeof(group_id));
+	memcpy(payload + 32, &finger_id, sizeof(finger_id));
+	int ret = goodix_command(t, app, payload, sizeof(payload), 15, time_ms);
+	printf("linux-template-save-status=%d\n", ret);
+	return ret ? report("save isolated Linux template", ret) : 0;
+}
+
+enum frame_operation { CAPTURE_IMAGE, ANALYZE_IMAGE, ENROLL_IMAGE };
+struct frame_result {
+	uint16_t remaining;
+	uint32_t finger_id;
+	bool retryable;
+};
+
 /* One image remains inside the signed TA; no image/template export or storage. */
 static int capture_sensor(struct transport *t, uint64_t app, uint64_t time_ms,
-			  int illumination_fd, bool analyze)
+			  int illumination_fd, enum frame_operation operation,
+			  struct frame_result *result)
 {
 	uint8_t wake[32] = {}, exposure[28] = {}, prepare[28] = {}, capture[40] = {}, sleep[28] = {};
-	uint32_t mode = 2;
+	uint32_t mode = operation == ENROLL_IMAGE ? 1 : 2;
 	int ret, status = 1;
 	bool illumination_attempted = false;
+	if (result)
+		memset(result, 0, sizeof(*result));
 
 	/* Capture selects sensor zero; initial discovery uses the all-sensors index. */
 	command_header(wake, 1002, 9);
@@ -613,7 +755,7 @@ static int capture_sensor(struct transport *t, uint64_t app, uint64_t time_ms,
 	}
 	puts("capture-command-completed; image retained in trusted application");
 	status = interrupted ? 1 : 0;
-	if (analyze && !interrupted) {
+	if (operation != CAPTURE_IMAGE && !interrupted) {
 		uint8_t image[160] = {};
 		/* Finish illumination before spending time on image processing. */
 		if (set_illumination(illumination_fd, false)) {
@@ -622,18 +764,31 @@ static int capture_sensor(struct transport *t, uint64_t app, uint64_t time_ms,
 			goto out;
 		}
 		illumination_attempted = false;
-		/* SZAlgo::authImage, with this fresh TA's empty template set. */
-		command_header(image, 1001, 2);
-		/* FingerprintCore's request field at 36 defaults to one on this HAL. */
-		uint32_t one = 1;
-		memcpy(image + 36, &one, sizeof(one));
-		/* onAuthDownEvt stores its normal 0x02000000 acquisition flags at 85. */
-		image[88] = 2;
-		ret = goodix_command(t, app, image, sizeof(image), 11, time_ms);
-		printf("frame-analysis-status=%d\n", ret);
+		bool enroll = operation == ENROLL_IMAGE;
+		command_header(image, 1001, enroll ? 1 : 2);
+		if (!enroll) {
+			/* SZAlgo::authImage, with this fresh TA's empty template set. */
+			uint32_t one = 1;
+			memcpy(image + 36, &one, sizeof(one));
+			image[88] = 2;
+		}
+		ret = goodix_command(t, app, image, enroll ? 48 : sizeof(image), 11, time_ms);
+		printf("%s-status=%d\n", enroll ? "enrollment-frame" : "frame-analysis", ret);
 		if (ret) {
-			report("analyze captured frame", ret);
+			report(enroll ? "process enrollment frame" : "analyze captured frame", ret);
 			status = 1;
+			if (result)
+				result->retryable = enroll && (ret == 1011 || ret == 1047);
+		} else if (enroll) {
+			uint16_t remaining;
+			memcpy(&remaining, image + 40, sizeof(remaining));
+			printf("enrollment-samples-remaining=%u\n", remaining);
+			if (result) {
+				result->remaining = remaining;
+				memcpy(&result->finger_id, image + 32, sizeof(result->finger_id));
+			}
+		} else if (result) {
+			memcpy(&result->finger_id, image + 48, sizeof(result->finger_id));
 		}
 		/* SZAlgo's fixed KPI reply contains processing diagnostics, no image. */
 		uint8_t kpi[188] = {};
@@ -642,6 +797,8 @@ static int capture_sensor(struct transport *t, uint64_t app, uint64_t time_ms,
 		if (ret) {
 			report("read frame processing diagnostics", ret);
 			status = 1;
+			if (result)
+				result->retryable = false;
 		} else {
 			for (size_t i = 28; i < sizeof(kpi); i += 4) {
 				uint32_t value;
@@ -655,6 +812,8 @@ out:
 	if (illumination_attempted && set_illumination(illumination_fd, false)) {
 		report("disable capture illumination", -1);
 		status = 1;
+		if (result)
+			result->retryable = false;
 	}
 	/* Reset capture state after processing, as observed on the working device. */
 	command_header(prepare, 1002, 11);
@@ -662,6 +821,8 @@ out:
 	if (ret) {
 		report("reset capture state", ret);
 		status = 1;
+		if (result)
+			result->retryable = false;
 	}
 	/* Sensor::doSleep releases the secure SPI bus before owned TA shutdown. */
 	command_header(sleep, 1002, 8);
@@ -669,24 +830,84 @@ out:
 	if (ret) {
 		report("sleep after capture", ret);
 		status = 1;
+		if (result)
+			result->retryable = false;
 	}
+	return status;
+}
+
+static int test_linux_enrollment(struct transport *t, uint64_t app, uint64_t time_ms,
+			       int illumination_fd, bool persist)
+{
+	int status = 1;
+	bool enrolling = true, authenticating = false;
+	if (start_linux_enrollment(t, app, time_ms))
+		goto out;
+	for (unsigned attempt = 0; attempt < 40 && !interrupted; attempt++) {
+		struct frame_result frame;
+		if (await_capture_trigger()) {
+			report("wait for enrollment sample", -1);
+			goto out;
+		}
+		if (capture_sensor(t, app, time_ms, illumination_fd, ENROLL_IMAGE, &frame)) {
+			if (frame.retryable) {
+				puts("enrollment-retry=sample-rejected");
+				continue;
+			}
+			goto out;
+		}
+		if (frame.remaining)
+			continue;
+		if (persist) {
+			status = save_linux_template(t, app, time_ms, frame.finger_id);
+			if (!status)
+				puts("linux-enrollment-saved; lift your finger before the next test");
+			goto out;
+		}
+		puts("ram-enrollment-completed; keep the same finger in place");
+		int ret = finish_linux_enrollment(t, app, time_ms);
+		enrolling = false;
+		if (ret)
+			goto out;
+		authenticating = true;
+		if (start_linux_session(t, app, time_ms))
+			goto out;
+		ret = capture_sensor(t, app, time_ms, illumination_fd, ANALYZE_IMAGE, &frame);
+		bool matched = !ret && frame.finger_id != 0;
+		printf("ram-verification=%s\n", matched ? "matched" : "not-matched");
+		status = matched ? 0 : 1;
+		goto out;
+	}
+	fputs("Enrollment test ended before completion\n", stderr);
+out:
+	if (enrolling && finish_linux_enrollment(t, app, time_ms))
+		status = 1;
+	if (authenticating && cancel_linux_session(t, app, time_ms))
+		status = 1;
 	return status;
 }
 
 int main(int argc, char **argv)
 {
 	struct transport t = { .fd = -1 };
-	bool triggered = argc == 4 && (!strcmp(argv[1], "--analyze-on-trigger") ||
-				       !strcmp(argv[1], "--capture-on-trigger"));
-	bool analyze = argc == 4 && (!strcmp(argv[1], "--analyze-once") ||
-				     !strcmp(argv[1], "--analyze-on-trigger"));
-	bool capture_test = triggered || analyze || (argc == 4 && !strcmp(argv[1], "--capture-once"));
-	bool finish_init = capture_test || (argc == 4 && !strcmp(argv[1], "--complete-initialization"));
+	bool stored_enrollment = argc == 4 && !strcmp(argv[1], "--enroll-linux-test");
+	bool stored_verification = argc == 4 && !strcmp(argv[1], "--verify-linux-test");
+	bool ram_enrollment = argc == 4 && !strcmp(argv[1], "--test-linux-enrollment");
+	bool enrollment_sample = argc == 4 && !strcmp(argv[1], "--sample-linux-enrollment");
+	bool session_capture = stored_verification || (argc == 4 && !strcmp(argv[1], "--analyze-linux-session"));
+	bool triggered = enrollment_sample || session_capture || (argc == 4 && (!strcmp(argv[1], "--analyze-on-trigger") ||
+				       !strcmp(argv[1], "--capture-on-trigger")));
+	bool analyze = session_capture || (argc == 4 && (!strcmp(argv[1], "--analyze-once") ||
+				     !strcmp(argv[1], "--analyze-on-trigger")));
+	bool capture_test = stored_enrollment || ram_enrollment || triggered || analyze || (argc == 4 && !strcmp(argv[1], "--capture-once"));
+	bool linux_session = argc == 4 && !strcmp(argv[1], "--probe-linux-session");
+	bool linux_enrollment = stored_enrollment || ram_enrollment || enrollment_sample || (argc == 4 && !strcmp(argv[1], "--probe-linux-enrollment"));
+	bool finish_init = capture_test || linux_session || linux_enrollment || (argc == 4 && !strcmp(argv[1], "--complete-initialization"));
 	bool algorithm_init = finish_init || (argc == 4 && !strcmp(argv[1], "--initialize-algorithm"));
 	bool sensor_init = algorithm_init || (argc == 4 && !strcmp(argv[1], "--initialize-sensor"));
 	bool sensor_test = sensor_init || (argc == 4 && !strcmp(argv[1], "--probe-sensor"));
 	bool may_load = sensor_test || (argc == 4 && !strcmp(argv[1], "--load-and-read-version"));
-	bool owned_app = false;
+	bool owned_app = false, session_attempted = false, enrollment_attempted = false;
 	uint64_t env = UINT64_MAX, loader = UINT64_MAX, app = UINT64_MAX;
 	const char *device;
 	uint32_t uid = COMPAT_APPLOADER_UID, arch = 0;
@@ -697,8 +918,12 @@ int main(int argc, char **argv)
 
 	if (!may_load && (argc != 3 || (strcmp(argv[1], "--inspect") && strcmp(argv[1], "--read-version")))) {
 		fprintf(stderr, "Usage: %s --inspect|--read-version /dev/tee0|/dev/smcinvoke\n"
-			"       %s --load-and-read-version|--probe-sensor|--initialize-sensor|--initialize-algorithm|--complete-initialization|--capture-once|--analyze-once|--capture-on-trigger|--analyze-on-trigger /dev/tee0 firmware.elf\n", argv[0], argv[0]);
+			"       %s --load-and-read-version|--probe-sensor|--initialize-sensor|--initialize-algorithm|--complete-initialization|--probe-linux-session|--probe-linux-enrollment|--capture-once|--analyze-once|--capture-on-trigger|--analyze-on-trigger|--analyze-linux-session|--sample-linux-enrollment|--test-linux-enrollment|--enroll-linux-test|--verify-linux-test /dev/tee0 firmware.elf\n", argv[0], argv[0]);
 		return 2;
+	}
+	if (linux_enrollment && getuid() != 0) {
+		fprintf(stderr, "Linux enrollment tests require root\n");
+		return 1;
 	}
 	device = argv[2];
 	if (strcmp(device, "/dev/tee0") && strcmp(device, "/dev/smcinvoke")) {
@@ -809,16 +1034,38 @@ int main(int argc, char **argv)
 		if (!status && sensor_init)
 			status = initialize_sensor(&t, app, time_ms, &configuration);
 		if (!status && finish_init)
-			status = configure_display(&t, app, time_ms, &configuration);
+			status = configure_sensor(&t, app, time_ms, &configuration, linux_enrollment);
 		if (!status && algorithm_init)
 			status = initialize_algorithm(&t, app, time_ms);
 		if (!status && finish_init)
 			status = finish_initialization(&t, app, time_ms);
+		if (!status && linux_session)
+			status = probe_linux_session(&t, app, time_ms);
+		if (!status && linux_enrollment && !enrollment_sample && !ram_enrollment && !stored_enrollment)
+			status = probe_linux_enrollment(&t, app, time_ms);
+		if (!status && enrollment_sample) {
+			enrollment_attempted = true;
+			status = start_linux_enrollment(&t, app, time_ms);
+		}
+		if (!status && session_capture) {
+			session_attempted = true;
+			status = start_linux_session(&t, app, time_ms);
+		}
 		/* Initialize with an unobstructed sensor before asking for a finger. */
-		if (!status && triggered && await_capture_trigger())
+		if (!status && triggered && !ram_enrollment && await_capture_trigger())
 			status = report("wait for capture trigger", -1);
-		if (!status && capture_test)
-			status = capture_sensor(&t, app, time_ms, illumination_fd, analyze);
+		if (!status && (ram_enrollment || stored_enrollment))
+			status = test_linux_enrollment(&t, app, time_ms, illumination_fd, stored_enrollment);
+		else if (!status && capture_test) {
+			struct frame_result frame;
+			status = capture_sensor(&t, app, time_ms, illumination_fd,
+					 enrollment_sample ? ENROLL_IMAGE : analyze ? ANALYZE_IMAGE : CAPTURE_IMAGE, &frame);
+			if (stored_verification) {
+				bool matched = !status && frame.finger_id != 0;
+				printf("linux-verification=%s\n", matched ? "matched" : "not-matched");
+				status = matched ? 0 : 1;
+			}
+		}
 	} else {
 		status = may_load || !strcmp(argv[1], "--read-version") ?
 			read_version(&t, app, time_ms) : 0;
@@ -826,6 +1073,10 @@ int main(int argc, char **argv)
 	if (interrupted)
 		status = 1;
 out:
+	if (enrollment_attempted && finish_linux_enrollment(&t, app, time_ms))
+		status = 1;
+	if (session_attempted && cancel_linux_session(&t, app, time_ms))
+		status = 1;
 	/* QSEECom_shutdown_app() calls op 2 on a controller it loaded itself. */
 	if (owned_app) {
 		ret = invoke(&t, app, 2, NULL, 0);

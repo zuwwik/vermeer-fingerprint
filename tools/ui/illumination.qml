@@ -10,6 +10,7 @@ Window {
     visibility: Window.FullScreen
     color: "black"
     property bool reportedFrame: false
+    property int touches: 0
 
     onFrameSwapped: {
         if (!reportedFrame) {
@@ -20,7 +21,8 @@ Window {
     Text {
         anchors.horizontalCenter: parent.horizontalCenter
         y: parent.height * 0.15
-        text: "Проверка датчика отпечатка"
+        text: "Проверка датчика отпечатка\nКасаний: " + window.touches
+        horizontalAlignment: Text.AlignHCenter
         color: "white"
         font.pixelSize: Math.max(14, window.width / 26)
     }
@@ -37,12 +39,14 @@ Window {
             onPressed: (mouse) => {
                 let dx = mouse.x - width / 2
                 let dy = mouse.y - height / 2
-                if (dx * dx + dy * dy <= width * width / 4)
+                if (dx * dx + dy * dy <= width * width / 4) {
+                    window.touches++
                     console.log("FP_FINGER_DOWN")
+                }
             }
             onReleased: console.log("FP_FINGER_UP")
         }
     }
-    Timer { interval: 30000; running: true; onTriggered: Qt.quit() }
+    Timer { interval: 120000; running: true; onTriggered: Qt.quit() }
     Item { anchors.fill: parent; focus: true; Keys.onEscapePressed: Qt.quit() }
 }

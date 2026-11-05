@@ -1,8 +1,8 @@
 # Vermeer fingerprint bring-up
 
 Experimental native Linux support for the Goodix optical fingerprint assembly
-in Redmi K70 / Poco F6 Pro. Enrollment, matching and desktop authentication are
-not working yet. No PAM, lock-screen changes or automatic service are installed.
+in Redmi K70 / Poco F6 Pro. Linux enrollment, template persistence and matching
+work in controlled tests. Desktop authentication is not integrated yet. No PAM, lock-screen changes or automatic service are installed.
 
 The intended integration is a Linux kernel resource driver, a native QTEE
 backend, libfprint/fprintd, and the desktop. Android HAL code and libraries are
@@ -33,10 +33,17 @@ Verified on experimental `7.2.0-sm8550-fp2+`:
 - The N11 panel's local illumination is visible with a rendered white target.
   Its two-second watchdog and explicit disable were tested. Host tests cover
   the calibrated DSI sequence and transaction failures.
-- A capture command returns success and retains its image inside the TA.
-  Per-frame processing still returns `1004` (`GF_ERROR_BAD_PARAMS`), including
-  with a finger present. A successful capture command does not prove that the
-  image is usable or that a fingerprint matches.
+- An isolated Linux enrollment accepts 15 samples and saves the template.
+  The enrolled finger matched after reloading the TA and after a full phone
+  reboot. Images and template contents stay inside the signed TA or its private
+  sealed-object store; they are not printed or committed.
+- Incomplete contact can produce `1141` (not matched / not live finger). A
+  subsequent deliberate placement matched. Retry behavior still needs work.
+- Empty-template analysis can return `1004`; that code alone did not establish
+  that the earlier captures were unusable.
+- Factory calibration must stay immutable during these tests. Allowing the TA
+  to regenerate `ExtraBMatrix.so` in a writable copy caused repeated `1011`
+  preprocessing failures; restoring read-only factory copies restored samples.
 
 The TA image is about 15 MiB. The experimental QCOMTEE branch uses CMA for
 buffers above the buddy allocation limit; small buffers keep the existing
@@ -147,9 +154,50 @@ The configured display profile uses the stock Vermeer fallback value five;
 `vendor.panel.display` was also absent in the Android recheck. Configuration is
 sent before algorithm initialization. The Android recheck also established
 selected-sensor wakeup, exposure level zero, and capture-state reset after
-processing; those latest corrections still need live Linux verification.
+processing; these corrections are verified in live Linux tests.
 Capture switches illumination off before per-frame processing. Analysis reports the TA status and fixed processing KPI
 metadata; it exports no image or template and writes no enrollment data.
+
+## Isolated Linux enrollment
+
+Enrollment is explicitly authorized by Linux root. Only opt-in enrollment modes
+set the owned TA instance's hardware-token requirement to zero, before algorithm
+initialization. Firmware and Android biometric storage are not modified.
+Production enrollment must enforce fprintd's normal authorization policy.
+
+```sh
+./qtee-probe --probe-linux-enrollment /dev/tee0 /private/gfvermeer.elf
+./qtee-probe --sample-linux-enrollment /dev/tee0 /private/gfvermeer.elf
+./qtee-probe --test-linux-enrollment /dev/tee0 /private/gfvermeer.elf
+```
+
+The first mode starts and cancels enrollment without capture. The second accepts
+one triggered sample. The third collects at most 40 attempts in RAM, then tests
+an immediate match. None sends the template-save command. Ordinary incomplete
+preprocessing (`1011`) and duplicate-area (`1047`) samples may be retried within
+that bound; transport and cleanup failures abort the test.
+
+Persistent tests are separate, explicit modes:
+
+```sh
+./qtee-probe --enroll-linux-test /dev/tee0 /private/gfvermeer.elf
+./qtee-probe --verify-linux-test /dev/tee0 /private/gfvermeer.elf
+```
+
+They require the native QTEE transport in `../vermeer-qtee-supplicant`, with a
+private state root and immutable factory-file copies under
+`mnt/vendor/persist/goodix/`. During live tests this factory subdirectory is a
+read-only bind mount, removed when the test finishes. The remaining state root
+is writable only by root. Never use Android's biometric directories as the
+state root. These development modes select group `0x564d0001` and namespace
+`/vermeer-linux-test/`; this is not a multiuser production layout.
+
+Each sample waits for `c` on stdin and reports the number of samples remaining.
+At zero, the persistent mode saves the completed finger identifier and cancels
+the enrollment session. A new verification invocation reloads the TA and reads
+the saved object. Verification succeeds only if processing succeeds and returns
+a nonzero finger identifier. Missing identifiers and failed saves are errors.
+No identifiers are accepted merely because capture itself succeeded.
 
 ## Host checks
 
@@ -166,7 +214,9 @@ bounds, EOF, traversal, symlinks, FIFO rejection, synthetic handles and write
 denial. A callback regression test checks output-only buffers whose incoming
 address is NULL. These checks also pass with AddressSanitizer and UBSan.
 
-Remaining work is usable calibrated frame processing, separate Linux enrollment
-storage and match/reject, cancellation, and libfprint/fprintd integration.
+Remaining work includes repeated match/reject and contact-quality tests,
+production enrollment lifecycle and storage management, and libfprint/fprintd
+integration with compositor illumination support. No PAM or lock-screen change
+is installed by these probes.
 The existing [Goodix reference port](https://github.com/wrobelda/goodix-fp-spi-linux)
 targets another sensor/TA; its commands are not interchangeable with Vermeer.
