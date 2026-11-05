@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: MIT
 import QtQuick
 import QtQuick.Window
-Window {
-    id: window
-    visibility: illumination.active ? Window.FullScreen : Window.Hidden
-    title: "Fingerprint"
-    color: "transparent"
+Item {
+    id: targetRoot
     Rectangle {
         id: target
         width: illumination.targetRect.width
@@ -13,15 +10,19 @@ Window {
         radius: width / 2
         x: illumination.targetRect.x
         y: illumination.targetRect.y
-        color: "white"
+        color: illumination.filling ? "white" : "transparent"
+        border.width: Math.max(3.75, width * 0.045)
+        border.color: "white"
         MouseArea {
             id: area
             anchors.fill: parent
             onPressed: (mouse) => {
                 let dx = mouse.x - width / 2
                 let dy = mouse.y - height / 2
-                if (dx * dx + dy * dy <= width * width / 4)
+                if (dx * dx + dy * dy <= width * width / 4) {
+                    illumination.press()
                     stableContact.restart()
+                }
             }
             onReleased: { stableContact.stop(); illumination.contact(false) }
             onCanceled: { stableContact.stop(); illumination.contact(false) }

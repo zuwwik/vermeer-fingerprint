@@ -2,7 +2,12 @@
 
 Experimental native Linux support for the Goodix optical fingerprint assembly
 in Redmi K70 / Poco F6 Pro. Linux enrollment, template persistence and matching
-work in controlled tests. Desktop authentication is not integrated yet. No PAM, lock-screen changes or automatic service are installed.
+work in controlled tests. A native libfprint driver, on-demand services and
+Qt illumination frontend are installed on the test phone. PAM authentication
+and KDE lock-screen authentication pass on the test phone. After correcting
+the secure reset/wakeup sequence, three consecutive lock-screen sessions matched
+on their first capture. An unregistered finger was rejected, followed by a
+successful enrolled-finger match. Long-term reliability remains under test.
 
 The intended integration is a Linux kernel resource driver, a native QTEE
 backend, libfprint/fprintd, and the desktop. Android HAL code and libraries are
@@ -222,7 +227,8 @@ illumination off before returning from a sample. Cancel the operation before
 closing; close also cancels, unloads only its owned TA and releases all resources.
 A completed enrollment identifier must match the last accepted sample before a
 save is permitted. Live native-library initialization and close succeed on fp2.
-This library is not yet connected to the system fprintd service.
+The `goodixvermeer` libfprint driver uses this library in the system fprintd
+service on the test phone.
 
 ## Host checks
 
@@ -239,10 +245,9 @@ bounds, EOF, traversal, symlinks, FIFO rejection, synthetic handles and write
 denial. A callback regression test checks output-only buffers whose incoming
 address is NULL. These checks also pass with AddressSanitizer and UBSan.
 
-Remaining work includes repeated match/reject and contact-quality tests,
-production enrollment lifecycle and storage management, and libfprint/fprintd
-integration with compositor illumination support. No PAM or lock-screen change
-is installed by these probes.
+The probes do not install PAM or desktop configuration. Permanent integration
+uses the separate components below. Further testing is needed for long-term
+reliability and false-accept/false-reject rates.
 The existing [Goodix reference port](https://github.com/wrobelda/goodix-fp-spi-linux)
 targets another sensor/TA; its commands are not interchangeable with Vermeer.
 
@@ -252,11 +257,15 @@ The `goodixvermeer` driver in `../vermeer-libfprint` connects the native C backe
 to libfprint and unmodified fprintd. Isolated fprintd tests verified a 15-stage
 enrollment for the desktop user, a positive `verify-match`, a negative
 `verify-no-match`, and cancellation with all sensor/TEE references released.
-Listing the saved template also succeeds through the native API. Delete commands
-have host protocol tests; a live delete test is still pending.
+Listing the saved template also succeeds through the native API. A live deletion
+test removed the sole template from a private copy of the Linux sealed-object
+store. The original store retained its template, and subsequent PAM
+authentication succeeded. This did not remove the desktop user's enrollment.
 
 `tools/desktop` is a Qt session component that renders the optical target.
-It reports stable physical contact only after a rendered frame. It never accepts
+The idle target is a transparent white ring; pressing it fills the circle white.
+It reports stable physical contact only after a rendered frame. `ScanComplete`
+resets the fill after processing, including retryable samples. It never accepts
 or supplies a fingerprint match or an enrollment authorization result. The
 libfprint driver receives those results directly from the signed TA and checks
 the identified finger against the caller's libfprint gallery.
@@ -267,23 +276,38 @@ fprintd's system-bus connection, with interface
 Only users with an active local graphical session may report contact. Stale
 presses are rejected; late releases are harmless. Callback tests cover inactive,
 remote and missing display sessions, stale generations, release races and
-cancellation on a private test bus.
+cancellation on a private test bus. The read-only `ActiveGeneration` property
+lets a restarted frontend recover a pending request without starting fprintd.
 
 The optional KDE frontend uses the compositor's
 [kde-lockscreen-overlay-v1 protocol](https://invent.kde.org/libraries/plasma-wayland-protocols/-/blob/master/src/protocols/kde-lockscreen-overlay-v1.xml).
 It displays the target without taking keyboard focus. Geometry is transformed
 from the panel's natural portrait coordinates. The Qt Wayland surface wrapper
 uses Qt's private native interface and must be rebuilt with the installed Qt
-version. Builds without this optional integration can provide the unlocked
-session target; other compositors need their own lock-screen frontend. Locked
-KDE operation and persistent deployment are still being validated.
+version. Overlay permission must be sent after Qt creates the xdg shell role,
+before the first rendered buffer, and again after each hide/show cycle. Live
+Wayland traces verify that ordering; the ring is visible on the KDE lock screen.
+Builds without this optional integration can provide the unlocked session
+target; other compositors need their own lock-screen frontend. An enrolled
+finger unlocked KDE through PAM/fprintd in live testing. Some subsequent
+sessions originally produced three TA `1141` rejections until reopening the
+device. Initialization must prepare the secure sensor driver for reset, pulse
+hardware reset, then issue wakeup separately; GPIO reset alone is insufficient.
+With that sequence, three consecutive KDE sessions matched on their first
+capture, and an unregistered finger was rejected. After use, the local HBM and
+sensor supply vote return to zero and both on-demand services stop. These are
+functional checks, not long-term reliability or false-accept-rate measurements.
 
 `packaging/` contains the D-Bus permission, on-demand filesystem listener unit,
 fprintd configuration and a Nura/Alpine `kde-fingerprint` PAM profile. The latter
 uses the distribution's `base-account`, `base-password` and `base-session`
 profiles. Installing these files requires a device-specific deployment; do not
 copy a PAM profile to an unrelated distribution. Existing password authentication
-is a separate profile.
+is a separate profile. On the test phone, the stock password profile is
+unchanged and `pamtester kde-fingerprint zuwwiks authenticate acct_mgmt`
+succeeded with an enrolled finger. The filesystem listener starts with fprintd
+and stops when no longer needed. Cancellation tests return sensor references
+and local HBM to zero.
 
 Calibration copies must be mounted read-only in the listener's filesystem
 namespace. Enrollment objects belong in a private Linux state directory. Do not

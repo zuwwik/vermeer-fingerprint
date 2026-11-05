@@ -13,7 +13,8 @@ public:
     ~LockscreenOverlay() override;
     void prepare(QWindow *window);
 private:
-    void allowUnmappedSurface(bool newlyCreated = false);
+    bool eventFilter(QObject *object, QEvent *event) override;
+    void allowUnmappedSurface();
     QPointer<QWindow> window;
     wl_surface *marked = nullptr;
 };
