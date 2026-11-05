@@ -92,6 +92,14 @@ static int initialize(struct vfp_device *d)
 	uint32_t info[4], one = 1, panel = 5;
 	int ret;
 	wake[29] = 0xff;
+	/* Release the TA's sensor state before pulsing hardware reset. A GPIO
+	 * reset alone does not reset the secure driver's wakeup state. */
+	wake[30] = 1;
+	if ((ret = command(d, wake, sizeof(wake), 1002, 9))) return ret;
+	if (ioctl(d->sensor_fd, GOODIX_FP_IOC_RESET, 0) ||
+	    ioctl(d->sensor_fd, GOODIX_FP_IOC_ENABLE_IRQ, 0)) return -errno;
+	memset(wake, 0, sizeof(wake));
+	wake[29] = 0xff;
 	if ((ret = command(d, wake, sizeof(wake), 1002, 9))) return ret;
 	if (clock_gettime(CLOCK_REALTIME, &now)) return -errno;
 	uint64_t seconds = now.tv_sec;
@@ -169,13 +177,15 @@ int vfp_open(struct vfp_device **out, const char *firmware, const char *attribut
 		ret = -EBUSY; goto fail;
 	}
 	if (ret != 23) goto fail;
-	ret = error_result(vfp_ta_load(&d->transport, d->loader, firmware, &d->application));
-	if (ret) goto fail;
-	d->owned = true;
+	/* The TA constructor may access the sensor. Own and power the hardware
+	 * before loading firmware; shutdown keeps it powered until the TA exits. */
 	d->sensor_fd = open("/dev/goodix_fp", O_RDWR | O_CLOEXEC | O_NONBLOCK);
 	if (d->sensor_fd < 0) { ret = -errno; goto fail; }
 	if (ioctl(d->sensor_fd, GOODIX_FP_IOC_RESET, 0) ||
 	    ioctl(d->sensor_fd, GOODIX_FP_IOC_ENABLE_IRQ, 0)) { ret = -errno; goto fail; }
+	ret = error_result(vfp_ta_load(&d->transport, d->loader, firmware, &d->application));
+	if (ret) goto fail;
+	d->owned = true;
 	if ((ret = initialize(d))) goto fail;
 	*out = d;
 	return 0;
@@ -241,7 +251,16 @@ int vfp_sample(struct vfp_device *d, struct vfp_sample *out,
 	if ((ret = command(d, capture, sizeof(capture), 1002, 3))) goto done;
 	if ((ret = illumination(d, false))) goto done;
 	if (cancelled && cancelled(user_data)) { ret = -ECANCELED; goto done; }
-	if (!enrolling) { uint32_t one = 1; memcpy(image + 36, &one, 4); image[88] = 2; }
+	if (!enrolling) {
+		uint32_t one = 1;
+		int32_t unavailable = -1000;
+		memcpy(image + 36, &one, 4);
+		image[88] = 2;
+		/* This board disables ambient/temperature input. Zero is a reading;
+		 * the sensor protocol uses -1000 for unavailable measurements. */
+		memcpy(image + 144, &unavailable, 4);
+		memcpy(image + 148, &unavailable, 4);
+	}
 	ret = command(d, image, enrolling ? 48 : sizeof(image), 1001, enrolling ? 1 : 2);
 	if (!ret) {
 		memcpy(&out->finger_id, image + (enrolling ? 32 : 48), 4);
@@ -254,8 +273,29 @@ int vfp_sample(struct vfp_device *d, struct vfp_sample *out,
 			}
 		} else if (!out->finger_id) ret = -EPROTO;
 	}
+	if (!enrolling && (ret == 0 || ret == 1008 || ret == 1141 || ret == 1011)) {
+		/* Complete an evaluated authentication before resetting capture state.
+		 * Successful matches also commit the TA's pending template adaptation.
+		 * Cancellation is reserved for an interrupted or failed transaction. */
+		uint8_t update[48] = {}, finish[48] = {};
+		uint32_t status = ret, finger = ret ? 0 : out->finger_id;
+		if (!ret) {
+			memcpy(update + 28, image + 28, 4);
+			memcpy(update + 32, image + 40, 8);
+			memcpy(update + 40, &finger, 4);
+			cleanup = command(d, update, sizeof(update), 1000, 12);
+		}
+		memcpy(finish + 28, &status, 4);
+		memcpy(finish + 32, &finger, 4);
+		int stop = command(d, finish, sizeof(finish), 1000, 17);
+		if (!cleanup) cleanup = stop;
+		if (!stop) d->operation = IDLE;
+	}
 done:
-	if (d->illumination_attempted) cleanup = illumination(d, false);
+	if (d->illumination_attempted) {
+		int off = illumination(d, false);
+		if (!cleanup) cleanup = off;
+	}
 	int reset = simple_command(d, 1002, 11);
 	int sleep = simple_command(d, 1002, 8);
 	if (!cleanup) cleanup = reset ? reset : sleep;

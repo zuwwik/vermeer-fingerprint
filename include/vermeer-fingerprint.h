@@ -18,6 +18,8 @@ int vfp_close(struct vfp_device *device);
 int vfp_select_group(struct vfp_device *, uint32_t group, const char *namespace_path);
 int vfp_begin_authentication(struct vfp_device *);
 int vfp_begin_enrollment(struct vfp_device *, uint64_t identity);
+/* An evaluated authentication finishes its TA transaction. Begin a new
+ * authentication for another sample; enrollment remains active until save/cancel. */
 int vfp_sample(struct vfp_device *, struct vfp_sample *,
                bool (*cancelled)(void *), void *user_data);
 int vfp_save(struct vfp_device *, uint32_t finger_id);
