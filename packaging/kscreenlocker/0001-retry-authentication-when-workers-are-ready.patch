@@ -1,0 +1,52 @@
+diff --git a/greeter/pamauthenticators.cpp b/greeter/pamauthenticators.cpp
+index e46392c..5727b5d 100644
+--- a/greeter/pamauthenticators.cpp
++++ b/greeter/pamauthenticators.cpp
+@@ -120,6 +120,19 @@ void PamAuthenticators::setState(AuthenticatorsState state)
+     Q_EMIT stateChanged();
+ }
+ 
++void PamAuthenticators::retryWhenReady(PamAuthenticator *authenticator)
++{
++    // The initial request can precede the worker's D-Bus ready handshake.
++    // Retry it without waiting for the password form's UI heartbeat. Queue
++    // the retry until after Ping has replied, and use the worker as context
++    // so replacing/cancelling it cannot leave a callback to a deleted object.
++    connect(authenticator, &PamAuthenticator::readyChanged, authenticator, [this, authenticator] {
++        if (d->state == AuthenticatorsState::Authenticating && !d->graceLocked && !isUnlocked()) {
++            authenticator->tryUnlock();
++        }
++    }, Qt::QueuedConnection);
++}
++
+ void PamAuthenticators::onAuthenticatorChanged()
+ {
+     qCWarning(KSCREENLOCKER_GREET) << "PamAuthenticators: Authenticator changed to" << m_authenticator;
+@@ -137,6 +150,7 @@ void PamAuthenticators::onAuthenticatorChanged()
+         d->m_fingerprintAuthenticator.reset();
+     } else if (m_authenticator != Authenticator::Fingerprint && !d->m_fingerprintAuthenticator) {
+         d->m_fingerprintAuthenticator = std::make_unique<PamAuthenticator>(KSCREENLOCKER_PAM_FINGERPRINT_SERVICE, m_loginName, PamAuthenticator::Fingerprint);
++        retryWhenReady(d->m_fingerprintAuthenticator.get());
+         connect(d->m_fingerprintAuthenticator.get(), &PamAuthenticator::succeeded, this, [this] {
+             qCDebug(KSCREENLOCKER_GREET) << "PamAuthenticators: Success from non-interactive authenticator" << qUtf8Printable(d->m_fingerprintAuthenticator->service());
+             saveAuthenticatorType(m_authenticator);
+@@ -196,6 +210,7 @@ void PamAuthenticators::onAuthenticatorChanged()
+     // Old one got deleted and thus disconnected. Let's connect the new one!
+ 
+     auto authenticator = d->m_activeAuthenticator.get();
++    retryWhenReady(authenticator);
+     connect(authenticator, &PamAuthenticator::succeeded, this, [this, authenticator] {
+         qCDebug(KSCREENLOCKER_GREET) << "PamAuthenticators: Success from interactive authenticator" << qUtf8Printable(authenticator->service());
+         saveAuthenticatorType(m_authenticator);
+diff --git a/greeter/pamauthenticators.h b/greeter/pamauthenticators.h
+index a12105d..bc0d7cc 100644
+--- a/greeter/pamauthenticators.h
++++ b/greeter/pamauthenticators.h
+@@ -108,6 +108,7 @@ public:
+     Q_SIGNAL void authenticatorChanged();
+ 
+ private:
++    void retryWhenReady(PamAuthenticator *authenticator);
+     void onAuthenticatorChanged();
+     Authenticator loadAuthenticatorType();
+     void saveAuthenticatorType(Authenticator authenticator);

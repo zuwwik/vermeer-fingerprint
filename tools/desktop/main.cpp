@@ -133,10 +133,9 @@ private slots:
     void request(qulonglong value, bool show) {
         ++stateRevision;
         if (show && value) {
-            auto wake = QDBusMessage::createMethodCall("org.freedesktop.ScreenSaver", "/ScreenSaver",
-                "org.freedesktop.ScreenSaver", "SimulateUserActivity");
-            wake.setAutoStartService(false);
-            QDBusConnection::sessionBus().asyncCall(wake);
+            // Authentication can start while PowerDevil is blanking the
+            // display. A target request is not user activity: keep the
+            // overlay ready without waking the screen back up.
             generation = value; enabled = true; filled = false; pendingContact = false; watchdog.start(130000);
             emit fillingChanged(); emit activeChanged();
         } else if (!show && value == generation) {
