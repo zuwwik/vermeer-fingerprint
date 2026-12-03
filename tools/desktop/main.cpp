@@ -37,7 +37,7 @@ public:
                     "org.freedesktop.DBus", "NameOwnerChanged",
                     this, SLOT(ownerChanged(QString,QString,QString)));
         watchdog.setSingleShot(true);
-        connect(&watchdog, &QTimer::timeout, this, &Illumination::abandon);
+        connect(&watchdog, &QTimer::timeout, this, &Illumination::refresh);
     }
     bool active() const { return enabled; }
     bool filling() const { return filled; }
@@ -52,12 +52,16 @@ public:
             "/org/vermeer/Fingerprint/Illumination0", "org.freedesktop.DBus.Properties", "Get");
         message << "org.vermeer.Fingerprint.Illumination1" << "ActiveGeneration";
         message.setAutoStartService(false);
-        auto *watcher = new QDBusPendingCallWatcher(QDBusConnection::systemBus().asyncCall(message), this);
+        auto *watcher = new QDBusPendingCallWatcher(QDBusConnection::systemBus().asyncCall(message, 1000), this);
         connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, watcher, revision] {
             QDBusPendingReply<QDBusVariant> reply = *watcher;
-            if (!reply.isError() && revision == stateRevision) {
-                const auto value = reply.value().variant().toULongLong();
-                request(value ? value : generation, value != 0);
+            if (revision == stateRevision) {
+                if (reply.isError()) {
+                    abandon();
+                } else {
+                    const auto value = reply.value().variant().toULongLong();
+                    request(value ? value : generation, value != 0);
+                }
             }
             watcher->deleteLater();
         });
@@ -133,6 +137,10 @@ private slots:
     void request(qulonglong value, bool show) {
         ++stateRevision;
         if (show && value) {
+            if (enabled && generation == value) {
+                watchdog.start(130000);
+                return;
+            }
             // Authentication can start while PowerDevil is blanking the
             // display. A target request is not user activity: keep the
             // overlay ready without waking the screen back up.
